@@ -896,6 +896,11 @@ app.post("/api/auth/:action", async (req, res) => {
         error: "This account does not have admin access. Please sign in with an administrator account.",
       });
     }
+    if (body.panel === "writer" && user.role !== "writer") {
+      return res.status(403).json({
+        error: "This is an administrator account. Please sign in through Admin Login.",
+      });
+    }
     res.cookie(SESSION_COOKIE, createSessionToken(user.id), sessionCookieOptions());
     return res.json({ user, message: `Welcome back, ${user.name.split(" ")[0]}.` });
   }
