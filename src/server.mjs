@@ -1422,7 +1422,16 @@ app.get("/robots.txt", (_req, res) => {
 
 app.get("/sitemap.xml", async (req, res) => {
   const catalog = await loadCatalog();
-  const origin = `${req.protocol}://${req.get("host")}`;
+  const configuredSite =
+    (process.env.SITE_URL || "").trim().replace(/\/+$/, "") ||
+    ALLOWED_ORIGINS.find((o) => o.startsWith("https://") && !o.includes("*")) ||
+    "";
+  const forwardedHost = String(req.get("x-forwarded-host") || "").split(",")[0].trim();
+  const origin =
+    configuredSite ||
+    (forwardedHost && !forwardedHost.includes("onrender.com")
+      ? `${req.protocol}://${forwardedHost}`
+      : `${req.protocol}://${req.get("host")}`);
   const urls = [
     `${origin}/`,
     `${origin}/about`,
