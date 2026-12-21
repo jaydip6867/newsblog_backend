@@ -821,6 +821,34 @@ app.get("/api/health", async (_req, res) => {
   }
 });
 
+async function getSessionUser(req) {
+  const uid = verifySessionToken(req.cookies?.[SESSION_COOKIE]);
+  if (!uid) return null;
+  const { users } = await getCollections();
+  const row = await users.findOne(
+    { id: uid, status: "active" },
+    { projection: { _id: 0, passwordHash: 0 } },
+  );
+  return row ?? null;
+}
+
+function sanitizeCatalogForUser(catalog, user) {
+  if (user?.role === "admin") return catalog;
+  const safeUsers = catalog.users.map(({ email: _email, ...rest }) => ({
+    ...rest,
+    email: user && rest.id === user.id ? _email : "",
+  }));
+  const safePosts = user
+    ? catalog.posts.filter((p) => p.status === "published" || p.author.id === user.id)
+    : catalog.posts.filter((p) => p.status === "published");
+  return {
+    ...catalog,
+    users: safeUsers,
+    posts: safePosts,
+    messages: [],
+  };
+}
+
 app.get("/api/catalog", async (req, res) => {
   try {
     const catalog = await loadCatalog();
@@ -828,7 +856,7 @@ app.get("/api/catalog", async (req, res) => {
     const user = uid
       ? catalog.users.find((u) => u.id === uid && u.status === "active") ?? null
       : null;
-    res.json({ catalog, user });
+    res.json({ catalog: sanitizeCatalogForUser(catalog, user), user });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -862,6 +890,11 @@ app.post("/api/auth/:action", async (req, res) => {
     const user = catalog.users.find((u) => u.id === row.id);
     if (!user || user.status !== "active") {
       return res.status(401).json({ error: "Those details do not match an active account." });
+    }
+    if (body.panel === "admin" && user.role !== "admin") {
+      return res.status(403).json({
+        error: "This account does not have admin access. Please sign in with an administrator account.",
+      });
     }
     res.cookie(SESSION_COOKIE, createSessionToken(user.id), sessionCookieOptions());
     return res.json({ user, message: `Welcome back, ${user.name.split(" ")[0]}.` });
@@ -990,10 +1023,19 @@ app.post("/api/public/:action", async (req, res) => {
 });
 
 app.get("/api/admin/:resource", async (req, res) => {
+  const sessionUser = await getSessionUser(req);
+  if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const { resource } = req.params;
+  const isAdmin = sessionUser.role === "admin";
+  if (!isAdmin && ["users", "messages", "settings", "pages"].includes(resource)) {
+    return res.status(403).json({ error: "Admin access required." });
+  }
   const cols = await getCollections();
   try {
-    if (resource === "posts") return res.json(await cols.posts.find({}, { projection: { _id: 0 } }).toArray());
+    if (resource === "posts") {
+      const filter = isAdmin ? {} : { authorId: sessionUser.id };
+      return res.json(await cols.posts.find(filter, { projection: { _id: 0 } }).toArray());
+    }
     if (resource === "users") return res.json(await cols.users.find({}, { projection: { _id: 0, passwordHash: 0 } }).toArray());
     if (resource === "categories") return res.json(await cols.categories.find({}, { projection: { _id: 0 } }).toArray());
     if (resource === "tags") return res.json(await cols.tags.find({}, { projection: { _id: 0 } }).toArray());
@@ -1008,7 +1050,13 @@ app.get("/api/admin/:resource", async (req, res) => {
 });
 
 app.post("/api/admin/:resource", async (req, res) => {
+  const sessionUser = await getSessionUser(req);
+  if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
+  const isAdmin = sessionUser.role === "admin";
   const { resource } = req.params;
+  if (!isAdmin && !["posts", "media"].includes(resource)) {
+    return res.status(403).json({ error: "Admin access required." });
+  }
   const cols = await getCollections();
   const body = req.body || {};
 
@@ -1018,7 +1066,7 @@ app.post("/api/admin/:resource", async (req, res) => {
       if (!title) return res.status(400).json({ error: "A title is required." });
       const content = markdownToBlocks(String(body.content ?? body.body ?? ""));
       const excerpt = String(body.excerpt ?? "").trim() || content.find((b) => b.type === "p")?.text.slice(0, 180) || "";
-      const authorId = Number(body.authorId) || 1;
+      const authorId = isAdmin ? (Number(body.authorId) || sessionUser.id) : sessionUser.id;
       const categoryId = Number(body.categoryId) || 1;
       const slug = await uniqueSlug("posts", title);
       const id = await getNextSequence("posts");
@@ -1152,7 +1200,13 @@ app.post("/api/admin/:resource", async (req, res) => {
 });
 
 app.patch("/api/admin/:resource", async (req, res) => {
+  const sessionUser = await getSessionUser(req);
+  if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
+  const isAdmin = sessionUser.role === "admin";
   const { resource } = req.params;
+  if (!isAdmin && !["posts", "users"].includes(resource)) {
+    return res.status(403).json({ error: "Admin access required." });
+  }
   const cols = await getCollections();
   const id = String(req.query.id ?? "");
   const body = req.body || {};
@@ -1163,7 +1217,13 @@ app.patch("/api/admin/:resource", async (req, res) => {
       if (!Number.isFinite(numericId)) return res.status(400).json({ error: "A valid post id is required." });
       const current = await cols.posts.findOne({ id: numericId });
       if (!current) return res.status(404).json({ error: "Post not found." });
+      if (!isAdmin && current.authorId !== sessionUser.id) {
+        return res.status(403).json({ error: "You can only edit your own posts." });
+      }
       const action = String(body.action ?? "");
+      if (!isAdmin && ["approve", "reject", "toggle-featured", "move-to-draft"].includes(action)) {
+        return res.status(403).json({ error: "Admin access required for this action." });
+      }
 
       if (action === "delete") {
         await cols.postTags.deleteMany({ postId: numericId });
@@ -1213,9 +1273,9 @@ app.patch("/api/admin/:resource", async (req, res) => {
             featuredCaption: body.featuredCaption !== undefined ? String(body.featuredCaption).trim() : current.featuredCaption ?? "",
             metaTitle: String(body.metaTitle ?? current.metaTitle).trim(),
             metaDescription: String(body.metaDescription ?? current.metaDescription).trim(),
-            status: action === "submit" ? "pending" : body.status ? String(body.status) : current.status,
+            status: action === "submit" ? "pending" : (isAdmin && body.status ? String(body.status) : (!isAdmin && body.status === "draft" ? "draft" : current.status)),
             feedback: action === "submit" ? null : current.feedback,
-            isFeatured: body.isFeatured !== undefined ? Boolean(body.isFeatured) : current.isFeatured,
+            isFeatured: isAdmin && body.isFeatured !== undefined ? Boolean(body.isFeatured) : current.isFeatured,
             readingTime: Math.max(1, Math.round(wordCount(content) / 200)),
             updatedAt: new Date(),
           },
@@ -1233,7 +1293,13 @@ app.patch("/api/admin/:resource", async (req, res) => {
 
     if (resource === "users") {
       if (!Number.isFinite(numericId)) return res.status(400).json({ error: "A valid user id is required." });
+      if (!isAdmin && numericId !== sessionUser.id) {
+        return res.status(403).json({ error: "You can only edit your own profile." });
+      }
       const action = String(body.action ?? "");
+      if (!isAdmin && action) {
+        return res.status(403).json({ error: "Admin access required for this action." });
+      }
       if (action === "block") {
         await cols.users.updateOne({ id: numericId }, { $set: { status: "blocked" } });
         return res.json({ message: "Writer blocked." });
@@ -1371,13 +1437,24 @@ app.patch("/api/admin/:resource", async (req, res) => {
 });
 
 app.delete("/api/admin/:resource", async (req, res) => {
+  const sessionUser = await getSessionUser(req);
+  if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
+  const isAdmin = sessionUser.role === "admin";
   const { resource } = req.params;
+  if (!isAdmin && resource !== "posts") {
+    return res.status(403).json({ error: "Admin access required." });
+  }
   const cols = await getCollections();
   const numeric = Number(req.query.id ?? "");
   if (!Number.isFinite(numeric)) return res.status(400).json({ error: "A valid id is required." });
 
   try {
     if (resource === "posts") {
+      const current = await cols.posts.findOne({ id: numeric }, { projection: { authorId: 1 } });
+      if (!current) return res.status(404).json({ error: "Post not found." });
+      if (!isAdmin && current.authorId !== sessionUser.id) {
+        return res.status(403).json({ error: "You can only delete your own posts." });
+      }
       await cols.postTags.deleteMany({ postId: numeric });
       await cols.comments.deleteMany({ postId: numeric });
       await cols.posts.deleteOne({ id: numeric });
