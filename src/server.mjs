@@ -21,9 +21,36 @@ const PORT = Number(process.env.PORT || 5000);
 const MONGODB_URI = process.env.MONGODB_URI;
 const SECRET = process.env.SESSION_SECRET || "meridian-local-dev-secret";
 const CLIENT_URL = process.env.CLIENT_URL || "http://localhost:5173";
+const IS_PROD = process.env.NODE_ENV === "production" || Boolean(process.env.RENDER);
+const ALLOWED_ORIGINS = CLIENT_URL.split(",")
+  .map((value) => value.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
 const SESSION_COOKIE = "meridian_session";
 const MAX_AGE = 60 * 60 * 24 * 7;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function sessionCookieOptions() {
+  return {
+    httpOnly: true,
+    sameSite: IS_PROD ? "none" : "lax",
+    secure: IS_PROD,
+    path: "/",
+    maxAge: MAX_AGE * 1000,
+  };
+}
+
+function isOriginAllowed(origin) {
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS.includes("*")) return true;
+  const normalized = origin.replace(/\/+$/, "");
+  if (ALLOWED_ORIGINS.includes(normalized)) return true;
+  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized)) return true;
+  return ALLOWED_ORIGINS.some((pattern) => {
+    if (!pattern.includes("*")) return false;
+    const regex = new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
+    return regex.test(normalized);
+  });
+}
 
 if (!MONGODB_URI) {
   throw new Error("MONGODB_URI is required in backend/.env or .env.local");
@@ -638,7 +665,16 @@ async function ensureTags(names) {
 }
 
 const app = express();
-app.use(cors({ origin: CLIENT_URL, credentials: true }));
+app.set("trust proxy", 1);
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (isOriginAllowed(origin)) return callback(null, true);
+      return callback(null, false);
+    },
+    credentials: true,
+  }),
+);
 app.use(express.json({ limit: "15mb" }));
 app.use(cookieParser());
 app.use("/uploads", express.static(path.join(BACKEND_DIR, "uploads")));
@@ -803,7 +839,11 @@ app.post("/api/auth/:action", async (req, res) => {
   const body = req.body || {};
 
   if (action === "logout") {
-    res.clearCookie(SESSION_COOKIE, { path: "/" });
+    res.clearCookie(SESSION_COOKIE, {
+      path: "/",
+      sameSite: IS_PROD ? "none" : "lax",
+      secure: IS_PROD,
+    });
     return res.json({ ok: true });
   }
 
@@ -823,12 +863,7 @@ app.post("/api/auth/:action", async (req, res) => {
     if (!user || user.status !== "active") {
       return res.status(401).json({ error: "Those details do not match an active account." });
     }
-    res.cookie(SESSION_COOKIE, createSessionToken(user.id), {
-      httpOnly: true,
-      sameSite: "lax",
-      path: "/",
-      maxAge: MAX_AGE * 1000,
-    });
+    res.cookie(SESSION_COOKIE, createSessionToken(user.id), sessionCookieOptions());
     return res.json({ user, message: `Welcome back, ${user.name.split(" ")[0]}.` });
   }
 
@@ -882,12 +917,7 @@ app.post("/api/auth/:action", async (req, res) => {
       passwordHash: hashPassword(password),
       createdAt: new Date(),
     });
-    res.cookie(SESSION_COOKIE, createSessionToken(id), {
-      httpOnly: true,
-      sameSite: "lax",
-      path: "/",
-      maxAge: MAX_AGE * 1000,
-    });
+    res.cookie(SESSION_COOKIE, createSessionToken(id), sessionCookieOptions());
     return res.json({
       ok: true,
       message: "Account created. Check your inbox — we sent a verification link.",
@@ -1414,6 +1444,14 @@ if (existsSync(path.join(distDir, "index.html"))) {
   app.use(express.static(distDir));
   app.get(/^(?!\/api).*/, (_req, res) => {
     res.sendFile(path.join(distDir, "index.html"));
+  });
+} else {
+  app.get("/", (_req, res) => {
+    res.json({
+      status: "ok",
+      service: "meridian-press-api",
+      health: "/api/health",
+    });
   });
 }
 
