@@ -1,0 +1,1422 @@
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import dotenv from "dotenv";
+import express from "express";
+import cors from "cors";
+import cookieParser from "cookie-parser";
+import { MongoClient } from "mongodb";
+import sharp from "sharp";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BACKEND_DIR = path.resolve(__dirname, "..");
+const ROOT_DIR = path.resolve(__dirname, "../..");
+
+dotenv.config({ path: path.join(BACKEND_DIR, ".env") });
+dotenv.config({ path: path.join(ROOT_DIR, ".env.local") });
+
+const PORT = Number(process.env.PORT || 5000);
+const MONGODB_URI = process.env.MONGODB_URI;
+const SECRET = process.env.SESSION_SECRET || "meridian-local-dev-secret";
+const CLIENT_URL = process.env.CLIENT_URL || "http://localhost:5173";
+const SESSION_COOKIE = "meridian_session";
+const MAX_AGE = 60 * 60 * 24 * 7;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+if (!MONGODB_URI) {
+  throw new Error("MONGODB_URI is required in backend/.env or .env.local");
+}
+
+const client = new MongoClient(MONGODB_URI);
+let dbPromise = null;
+
+async function getDb() {
+  if (!dbPromise) {
+    dbPromise = client.connect().then((c) => c.db());
+  }
+  return dbPromise;
+}
+
+async function getCollections() {
+  const db = await getDb();
+  return {
+    db,
+    users: db.collection("users"),
+    categories: db.collection("categories"),
+    tags: db.collection("tags"),
+    posts: db.collection("posts"),
+    postTags: db.collection("post_tags"),
+    comments: db.collection("comments"),
+    messages: db.collection("messages"),
+    media: db.collection("media"),
+    subscribers: db.collection("subscribers"),
+    settings: db.collection("settings"),
+    pages: db.collection("pages"),
+    counters: db.collection("counters"),
+    translations: db.collection("translations"),
+  };
+}
+
+async function getNextSequence(name) {
+  const { counters } = await getCollections();
+  const result = await counters.findOneAndUpdate(
+    { _id: name },
+    { $inc: { seq: 1 } },
+    { upsert: true, returnDocument: "after" },
+  );
+  return result?.seq ?? 1;
+}
+
+function hashPassword(password) {
+  return createHash("sha256").update(password).digest("hex");
+}
+
+function sign(value) {
+  return createHmac("sha256", SECRET).update(value).digest("base64url");
+}
+
+function createSessionToken(uid) {
+  const payload = { uid, exp: Date.now() + MAX_AGE * 1000 };
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return `${body}.${sign(body)}`;
+}
+
+function verifySessionToken(token) {
+  if (!token) return null;
+  const [body, signature] = token.split(".");
+  if (!body || !signature) return null;
+  const expected = sign(body);
+  const a = Buffer.from(signature);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(body, "base64url").toString());
+    if (!payload.uid || payload.exp < Date.now()) return null;
+    return payload.uid;
+  } catch {
+    return null;
+  }
+}
+
+function slugify(value) {
+  return String(value ?? "")
+    .toLowerCase()
+    .trim()
+    .replace(/['’]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function blocksToPlainText(blocks) {
+  if (!Array.isArray(blocks)) return "";
+  return blocks
+    .map((block) => {
+      if (block.type === "list") return (block.items || []).join(" ");
+      if (block.type === "table") {
+        return [...(block.headers || []), ...(block.rows || []).flat()].join(" ");
+      }
+      if (block.type === "code") return block.code || "";
+      if (block.type === "image") return block.alt || block.caption || "";
+      return block.text || "";
+    })
+    .join(" ");
+}
+
+function wordCount(blocks) {
+  return blocksToPlainText(blocks).trim().split(/\s+/).filter(Boolean).length;
+}
+
+function markdownToBlocks(markdown) {
+  const lines = String(markdown ?? "").replace(/\r\n/g, "\n").split("\n");
+  const blocks = [];
+  let paragraph = [];
+  let listItems = [];
+  let listOrdered = false;
+  let inCode = false;
+  let codeLines = [];
+  let codeLang = "";
+
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    blocks.push({ type: "p", text: paragraph.join(" ").trim() });
+    paragraph = [];
+  };
+
+  const flushList = () => {
+    if (!listItems.length) return;
+    blocks.push({ type: "list", ordered: listOrdered, items: listItems });
+    listItems = [];
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    if (line.startsWith("```")) {
+      flushParagraph();
+      flushList();
+      if (inCode) {
+        blocks.push({ type: "code", language: codeLang || "ts", code: codeLines.join("\n") });
+        inCode = false;
+        codeLines = [];
+        codeLang = "";
+      } else {
+        inCode = true;
+        codeLang = line.slice(3).trim();
+      }
+      continue;
+    }
+    if (inCode) {
+      codeLines.push(rawLine);
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
+    if (trimmed.startsWith("#### ")) {
+      flushParagraph();
+      flushList();
+      blocks.push({ type: "h4", text: trimmed.slice(5).trim() });
+    } else if (trimmed.startsWith("### ")) {
+      flushParagraph();
+      flushList();
+      blocks.push({ type: "h3", text: trimmed.slice(4).trim() });
+    } else if (trimmed.startsWith("## ")) {
+      flushParagraph();
+      flushList();
+      blocks.push({ type: "h2", text: trimmed.slice(3).trim() });
+    } else if (trimmed.startsWith("> ")) {
+      flushParagraph();
+      flushList();
+      blocks.push({ type: "quote", text: trimmed.slice(2).trim() });
+    } else if (trimmed.startsWith("::: ")) {
+      flushParagraph();
+      flushList();
+      const [title, ...rest] = trimmed.slice(4).split("|");
+      blocks.push({ type: "callout", title: (title || "Note").trim(), text: rest.join("|").trim() });
+    } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+      flushParagraph();
+      if (listItems.length && listOrdered) flushList();
+      listOrdered = false;
+      listItems.push(trimmed.slice(2).trim());
+    } else if (/^\d+\.\s+/.test(trimmed)) {
+      flushParagraph();
+      if (listItems.length && !listOrdered) flushList();
+      listOrdered = true;
+      listItems.push(trimmed.replace(/^\d+\.\s+/, "").trim());
+    } else {
+      flushList();
+      paragraph.push(trimmed);
+    }
+  }
+  flushParagraph();
+  flushList();
+  return blocks;
+}
+
+const FALLBACK_AUTHOR = {
+  id: 0,
+  username: "editorial",
+  email: "hello@meridian.press",
+  name: "Meridian Editorial",
+  avatar: null,
+  bio: "",
+  role: "writer",
+  status: "active",
+  website: null,
+  twitter: null,
+  linkedin: null,
+  postCount: 0,
+  createdAt: new Date().toISOString(),
+};
+
+const FALLBACK_CATEGORY = {
+  id: 0,
+  name: "Uncategorised",
+  slug: "uncategorised",
+  description: "",
+  parentId: null,
+};
+
+function toIso(value) {
+  if (!value) return new Date().toISOString();
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+let seedPromise = null;
+
+async function ensureSeeded() {
+  if (seedPromise) return seedPromise;
+  seedPromise = (async () => {
+    const cols = await getCollections();
+    const catCount = await cols.categories.countDocuments({}, { limit: 1 });
+    if (catCount === 0) {
+      await cols.categories.insertMany([
+        { id: 1, name: "Technology", slug: "technology", description: "Deep dives into software, AI, and mobile ecosystems.", parentId: null, createdAt: new Date() },
+        { id: 2, name: "AI & Automation", slug: "ai-automation", description: "Practical artificial intelligence tools and workflows.", parentId: 1, createdAt: new Date() },
+        { id: 3, name: "Mobile & Web", slug: "mobile-web", description: "Modern web performance, Core Web Vitals, and mobile UX.", parentId: 1, createdAt: new Date() },
+        { id: 4, name: "Personal Thoughts", slug: "personal-thoughts", description: "Reflective essays, life lessons, and multilingual perspectives.", parentId: null, createdAt: new Date() },
+        { id: 5, name: "Lifestyle", slug: "lifestyle", description: "Intentional living, productivity, and digital minimalism.", parentId: null, createdAt: new Date() },
+        { id: 6, name: "Business", slug: "business", description: "Creator economy, AdSense monetization, and digital strategy.", parentId: null, createdAt: new Date() },
+      ]);
+      await cols.counters.updateOne({ _id: "categories" }, { $max: { seq: 6 } }, { upsert: true });
+    }
+
+    const userCount = await cols.users.countDocuments({}, { limit: 1 });
+    if (userCount === 0) {
+      const demoHash = hashPassword("demo1234");
+      await cols.users.insertMany([
+        {
+          id: 1,
+          username: "elena",
+          email: "elena@meridian.press",
+          name: "Elena Marchetti",
+          role: "admin",
+          status: "active",
+          avatar: "/images/author-elena.webp",
+          bio: "Editor-in-chief covering technology, AI, and editorial strategy.",
+          website: null,
+          twitter: null,
+          linkedin: null,
+          passwordHash: demoHash,
+          createdAt: new Date(),
+        },
+        {
+          id: 2,
+          username: "daniel",
+          email: "daniel@meridian.press",
+          name: "Daniel Okafor",
+          role: "writer",
+          status: "active",
+          avatar: "/images/author-daniel.webp",
+          bio: "Contributing writer covering business, creator economy, and lifestyle.",
+          website: null,
+          twitter: null,
+          linkedin: null,
+          passwordHash: demoHash,
+          createdAt: new Date(),
+        },
+      ]);
+      await cols.counters.updateOne({ _id: "users" }, { $max: { seq: 2 } }, { upsert: true });
+    }
+
+    const postCount = await cols.posts.countDocuments({}, { limit: 1 });
+    if (postCount === 0) {
+      const now = new Date();
+      await cols.posts.insertMany([
+        {
+          id: 1,
+          authorId: 1,
+          categoryId: 2,
+          title: "Why Small Software Teams Ship Faster Than Large Ones",
+          slug: "why-small-software-teams-ship-faster",
+          excerpt: "Clear ownership, fewer handoffs, and focused architecture beat bloated headcount in modern product engineering.",
+          content: [
+            { type: "p", text: "Small engineering teams succeed because communication overhead stays low and every contributor understands the full system." },
+            { type: "h2", text: "Ownership over coordination" },
+            { type: "p", text: "When three people own a feature end to end, decisions happen in minutes instead of waiting for weekly alignment meetings." },
+          ],
+          featuredImage: "/images/workspace.webp",
+          featuredAlt: "Open laptop on a bright workspace desk",
+          featuredCaption: "A clean desk is the beginning of a longer thought.",
+          status: "published",
+          feedback: null,
+          isFeatured: true,
+          views: 1420,
+          readingTime: 4,
+          metaTitle: "Why Small Software Teams Ship Faster",
+          metaDescription: "Clear ownership and focused architecture in modern product engineering.",
+          publishedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: 2,
+          authorId: 2,
+          categoryId: 6,
+          title: "Building a Sustainable Independent Publication",
+          slug: "building-sustainable-independent-publication",
+          excerpt: "How thoughtful editorial standards, fast pages, and reader trust compound into durable media revenue.",
+          content: [
+            { type: "p", text: "Independent publications thrive when they respect reader attention and keep page performance fast." },
+            { type: "h2", text: "Clarity and trust" },
+            { type: "p", text: "Consistent publishing schedules and transparent editorial policies turn casual visitors into regular readers." },
+          ],
+          featuredImage: "/images/desk-coffee.webp",
+          featuredAlt: "Black coffee mug beside a laptop",
+          featuredCaption: "The first cup of the day, still warm.",
+          status: "published",
+          feedback: null,
+          isFeatured: true,
+          views: 980,
+          readingTime: 5,
+          metaTitle: "Building a Sustainable Independent Publication",
+          metaDescription: "Editorial standards, fast pages, and reader trust.",
+          publishedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: 3,
+          authorId: 1,
+          categoryId: 3,
+          title: "Modern Web Performance and Core Web Vitals",
+          slug: "modern-web-performance-core-web-vitals",
+          excerpt: "Practical steps to eliminate layout shift, optimize WebP media, and keep interaction latency under 100ms.",
+          content: [
+            { type: "p", text: "Fast web pages are not an afterthought—they directly shape reader retention and search visibility." },
+            { type: "h2", text: "Zero layout shift" },
+            { type: "p", text: "Always set explicit width and height attributes on images and reserve space for dynamic slots." },
+          ],
+          featuredImage: "/images/ai-network.webp",
+          featuredAlt: "Abstract neural network visualization",
+          featuredCaption: "Connected data flows.",
+          status: "published",
+          feedback: null,
+          isFeatured: true,
+          views: 845,
+          readingTime: 4,
+          metaTitle: "Modern Web Performance and Core Web Vitals",
+          metaDescription: "Eliminate layout shift and keep interaction latency low.",
+          publishedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: 4,
+          authorId: 2,
+          categoryId: 5,
+          title: "Intentional Living and Digital Minimalism",
+          slug: "intentional-living-digital-minimalism",
+          excerpt: "Quiet mornings, fewer notifications, and deliberate reading habits make room for deeper work.",
+          content: [
+            { type: "p", text: "Reducing digital noise starts with choosing which tools and publications deserve your daily attention." },
+          ],
+          featuredImage: "/images/swiss-lake.webp",
+          featuredAlt: "Turquoise alpine lake surrounded by green mountains",
+          featuredCaption: "Calm mornings at first light.",
+          status: "published",
+          feedback: null,
+          isFeatured: false,
+          views: 620,
+          readingTime: 3,
+          metaTitle: "Intentional Living and Digital Minimalism",
+          metaDescription: "Deliberate habits for deeper focus.",
+          publishedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: 5,
+          authorId: 1,
+          categoryId: 4,
+          title: "Why Writing in Public Clarifies Your Thinking",
+          slug: "why-writing-in-public-clarifies-thinking",
+          excerpt: "Putting half-formed ideas into clear paragraphs forces you to test what you actually believe.",
+          content: [
+            { type: "p", text: "Writing is not just a way to share conclusions—it is how we discover whether an argument holds together." },
+          ],
+          featuredImage: "/images/code-face.webp",
+          featuredAlt: "Person in low light reading code",
+          featuredCaption: "Writing is a way of reading a problem carefully.",
+          status: "published",
+          feedback: null,
+          isFeatured: false,
+          views: 510,
+          readingTime: 3,
+          metaTitle: "Why Writing in Public Clarifies Your Thinking",
+          metaDescription: "Testing ideas through clear writing.",
+          publishedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
+      await cols.counters.updateOne({ _id: "posts" }, { $max: { seq: 5 } }, { upsert: true });
+    }
+  })().catch((err) => {
+    seedPromise = null;
+    throw err;
+  });
+  return seedPromise;
+}
+
+async function loadCatalog() {
+  await ensureSeeded();
+  const cols = await getCollections();
+  const [
+    userRows,
+    categoryRows,
+    tagRows,
+    postRows,
+    postTagRows,
+    mediaRows,
+    messageRows,
+    pageRows,
+    settingRows,
+    commentRows,
+  ] = await Promise.all([
+    cols.users.find({}).sort({ id: 1 }).toArray(),
+    cols.categories.find({}).sort({ id: 1 }).toArray(),
+    cols.tags.find({}).sort({ id: 1 }).toArray(),
+    cols.posts.find({}).sort({ updatedAt: -1, id: -1 }).toArray(),
+    cols.postTags.find({}).toArray(),
+    cols.media.find({}).sort({ id: -1 }).toArray(),
+    cols.messages.find({}).sort({ createdAt: -1 }).toArray(),
+    cols.pages.find({}).toArray(),
+    cols.settings.find({}).toArray(),
+    cols.comments.find({ status: "approved" }).sort({ createdAt: -1 }).toArray(),
+  ]);
+
+  const categoryMap = new Map(
+    categoryRows.map((row) => [
+      row.id,
+      {
+        id: row.id,
+        name: row.name,
+        slug: row.slug,
+        description: row.description ?? "",
+        parentId: row.parentId ?? null,
+      },
+    ]),
+  );
+
+  const tagsById = new Map(
+    tagRows.map((row) => [row.id, { id: row.id, name: row.name, slug: row.slug }]),
+  );
+  const tagsByPost = new Map();
+  for (const relation of postTagRows) {
+    const tag = tagsById.get(relation.tagId);
+    if (!tag) continue;
+    const list = tagsByPost.get(relation.postId) ?? [];
+    list.push(tag);
+    tagsByPost.set(relation.postId, list);
+  }
+
+  const commentsByPost = new Map();
+  for (const row of commentRows) {
+    const list = commentsByPost.get(row.postId) ?? [];
+    list.push({
+      id: row.id,
+      name: row.name,
+      body: row.body,
+      createdAt: toIso(row.createdAt),
+    });
+    commentsByPost.set(row.postId, list);
+  }
+
+  const userItems = userRows.map((row) => ({
+    id: row.id,
+    username: row.username,
+    email: row.email,
+    name: row.name,
+    avatar: row.avatar ?? null,
+    bio: row.bio ?? null,
+    role: row.role === "admin" ? "admin" : "writer",
+    status: row.status,
+    website: row.website ?? null,
+    twitter: row.twitter ?? null,
+    linkedin: row.linkedin ?? null,
+    postCount: postRows.filter((post) => post.authorId === row.id).length,
+    createdAt: toIso(row.createdAt),
+  }));
+  const userMap = new Map(userItems.map((user) => [user.id, user]));
+
+  const postItems = postRows.map((row) => {
+    const author = userMap.get(row.authorId) ?? FALLBACK_AUTHOR;
+    const category = categoryMap.get(row.categoryId) ?? FALLBACK_CATEGORY;
+    const content = row.content ?? [];
+    return {
+      id: row.id,
+      title: row.title,
+      slug: row.slug,
+      excerpt: row.excerpt ?? "",
+      image: row.featuredImage ?? null,
+      imageAlt: row.featuredAlt ?? null,
+      imageCaption: row.featuredCaption ?? null,
+      status: row.status,
+      feedback: row.feedback ?? null,
+      featured: Boolean(row.isFeatured),
+      views: row.views ?? 0,
+      readingTime: row.readingTime || Math.max(1, Math.round(wordCount(content) / 200)),
+      metaTitle: row.metaTitle ?? "",
+      metaDescription: row.metaDescription ?? "",
+      publishedAt: row.publishedAt ? toIso(row.publishedAt) : null,
+      updatedAt: toIso(row.updatedAt),
+      author,
+      category,
+      parentCategory: category.parentId ? categoryMap.get(category.parentId) ?? null : null,
+      content,
+      tags: tagsByPost.get(row.id) ?? [],
+      comments: commentsByPost.get(row.id) ?? [],
+      wordCount: wordCount(content),
+    };
+  });
+
+  return {
+    users: userItems,
+    categories: Array.from(categoryMap.values()),
+    tags: tagRows.map((row) => ({ id: row.id, name: row.name, slug: row.slug })),
+    posts: postItems,
+    media: mediaRows.map((row) => ({
+      id: row.id,
+      url: row.url,
+      alt: row.alt ?? "",
+      caption: row.caption ?? null,
+      width: row.width ?? 1200,
+      height: row.height ?? 800,
+      format: row.format ?? "webp",
+      createdAt: toIso(row.createdAt),
+    })),
+    messages: messageRows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      email: row.email,
+      subject: row.subject,
+      body: row.body,
+      read: Boolean(row.read),
+      createdAt: toIso(row.createdAt),
+    })),
+    pages: pageRows.map((row) => ({
+      slug: row.slug,
+      title: row.title,
+      description: row.description ?? "",
+      content: row.content ?? [],
+      updatedAt: toIso(row.updatedAt),
+    })),
+    settings: Object.fromEntries(settingRows.map((row) => [row.key, row.value])),
+  };
+}
+
+async function uniqueSlug(collectionName, base, excludeId = null) {
+  const cols = await getCollections();
+  const col = cols[collectionName];
+  const value = slugify(base) || "item";
+  let candidate = value;
+  let attempt = 2;
+  while (true) {
+    const query = excludeId ? { slug: candidate, id: { $ne: excludeId } } : { slug: candidate };
+    const found = await col.findOne(query, { projection: { id: 1 } });
+    if (!found) return candidate;
+    candidate = `${value}-${attempt}`;
+    attempt += 1;
+  }
+}
+
+async function uniqueUsername(name) {
+  const { users } = await getCollections();
+  const base = slugify(name) || `writer-${Date.now()}`;
+  let candidate = base;
+  let attempt = 2;
+  while (true) {
+    const found = await users.findOne({ username: candidate }, { projection: { id: 1 } });
+    if (!found) return candidate;
+    candidate = `${base}-${attempt}`;
+    attempt += 1;
+  }
+}
+
+async function ensureTags(names) {
+  const { tags } = await getCollections();
+  const result = [];
+  for (const raw of names) {
+    const name = raw.trim().slice(0, 60);
+    if (!name) continue;
+    const slug = slugify(name);
+    const existing = await tags.findOne({ slug }, { projection: { id: 1 } });
+    if (existing) {
+      result.push(existing.id);
+      continue;
+    }
+    const id = await getNextSequence("tags");
+    await tags.insertOne({ id, name, slug });
+    result.push(id);
+  }
+  return result;
+}
+
+const app = express();
+app.use(cors({ origin: CLIENT_URL, credentials: true }));
+app.use(express.json({ limit: "15mb" }));
+app.use(cookieParser());
+app.use("/uploads", express.static(path.join(BACKEND_DIR, "uploads")));
+
+const translationMemoryCache = new Map();
+
+async function translateSingle(text, target) {
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=${encodeURIComponent(
+    target,
+  )}&dt=t&q=${encodeURIComponent(text)}`;
+  const response = await fetch(url);
+  if (!response.ok) return text;
+  const data = await response.json();
+  if (!Array.isArray(data) || !Array.isArray(data[0])) return text;
+  return data[0].map((part) => (Array.isArray(part) ? part[0] ?? "" : "")).join("") || text;
+}
+
+async function translateBatch(texts, target) {
+  if (!texts.length) return [];
+  const SEP = "\n[[999]]\n";
+  const joined = texts.join(SEP);
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=${encodeURIComponent(
+    target,
+  )}&dt=t&q=${encodeURIComponent(joined)}`;
+  try {
+    const response = await fetch(url);
+    if (!response.ok) return texts;
+    const data = await response.json();
+    if (!Array.isArray(data) || !Array.isArray(data[0])) return texts;
+    const full = data[0].map((part) => (Array.isArray(part) ? part[0] ?? "" : "")).join("");
+    const parts = full.split(/\s*\[\[999\]\]\s*/);
+    if (parts.length === texts.length) {
+      return parts.map((p, i) => p.trim() || texts[i]);
+    }
+  } catch {}
+  return Promise.all(texts.map((t) => translateSingle(t, target).catch(() => t)));
+}
+
+app.post("/api/translate", async (req, res) => {
+  try {
+    const target = String(req.body?.target ?? "").trim();
+    if (target !== "hi" && target !== "gu") {
+      return res.status(400).json({ error: "Unsupported target language." });
+    }
+    const rawTexts = Array.isArray(req.body?.texts) ? req.body.texts : [];
+    const uniqueTexts = Array.from(
+      new Set(rawTexts.map((t) => String(t ?? "").trim()).filter((t) => t.length > 0 && t.length <= 4000)),
+    );
+    if (!uniqueTexts.length) return res.json({ map: {} });
+
+    const map = {};
+    const missing = [];
+
+    for (const text of uniqueTexts) {
+      const key = `${target}:${createHash("sha1").update(text).digest("hex")}`;
+      if (translationMemoryCache.has(key)) {
+        map[text] = translationMemoryCache.get(key);
+      } else {
+        missing.push({ text, key });
+      }
+    }
+
+    if (missing.length) {
+      const { translations } = await getCollections();
+      const dbRows = await translations
+        .find({ key: { $in: missing.map((m) => m.key) } })
+        .toArray();
+      const dbByKey = new Map(dbRows.map((r) => [r.key, r.translated]));
+
+      const stillMissing = [];
+      for (const item of missing) {
+        const cached = dbByKey.get(item.key);
+        if (cached) {
+          translationMemoryCache.set(item.key, cached);
+          map[item.text] = cached;
+        } else {
+          stillMissing.push(item);
+        }
+      }
+
+      // Group into ~1500-char batches for fast, single-roundtrip translation
+      const chunks = [];
+      let current = [];
+      let currentLen = 0;
+      for (const item of stillMissing) {
+        if (current.length > 0 && (currentLen + item.text.length > 1500 || current.length >= 20)) {
+          chunks.push(current);
+          current = [];
+          currentLen = 0;
+        }
+        current.push(item);
+        currentLen += item.text.length + 12;
+      }
+      if (current.length) chunks.push(current);
+
+      const translatedAll = [];
+      await Promise.all(
+        chunks.map(async (chunk) => {
+          const out = await translateBatch(
+            chunk.map((c) => c.text),
+            target,
+          );
+          chunk.forEach((item, idx) => {
+            const translated = out[idx] || item.text;
+            translationMemoryCache.set(item.key, translated);
+            map[item.text] = translated;
+            translatedAll.push({ ...item, translated });
+          });
+        }),
+      );
+
+      if (translatedAll.length) {
+        await translations.bulkWrite(
+          translatedAll.map((r) => ({
+            updateOne: {
+              filter: { key: r.key },
+              update: { $set: { key: r.key, target, source: r.text, translated: r.translated } },
+              upsert: true,
+            },
+          })),
+        );
+      }
+    }
+
+    return res.json({ map });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+app.get("/api/health", async (_req, res) => {
+  try {
+    const catalog = await loadCatalog();
+    res.json({
+      status: "ok",
+      database: "connected",
+      posts: catalog.posts.length,
+      categories: catalog.categories.length,
+      writers: catalog.users.filter((u) => u.role === "writer").length,
+      pages: catalog.pages.length,
+    });
+  } catch (error) {
+    res.status(500).json({ status: "error", message: error.message });
+  }
+});
+
+app.get("/api/catalog", async (req, res) => {
+  try {
+    const catalog = await loadCatalog();
+    const uid = verifySessionToken(req.cookies?.[SESSION_COOKIE]);
+    const user = uid
+      ? catalog.users.find((u) => u.id === uid && u.status === "active") ?? null
+      : null;
+    res.json({ catalog, user });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/auth/:action", async (req, res) => {
+  const { action } = req.params;
+  const body = req.body || {};
+
+  if (action === "logout") {
+    res.clearCookie(SESSION_COOKIE, { path: "/" });
+    return res.json({ ok: true });
+  }
+
+  if (action === "login") {
+    const email = String(body.email ?? "").trim().toLowerCase();
+    const password = String(body.password ?? "");
+    if (!email || !password) {
+      return res.status(400).json({ error: "Enter your email and password." });
+    }
+    const { users } = await getCollections();
+    const row = await users.findOne({ email }, { projection: { id: 1, passwordHash: 1 } });
+    if (!row || row.passwordHash !== hashPassword(password)) {
+      return res.status(401).json({ error: "Those details do not match an active account." });
+    }
+    const catalog = await loadCatalog();
+    const user = catalog.users.find((u) => u.id === row.id);
+    if (!user || user.status !== "active") {
+      return res.status(401).json({ error: "Those details do not match an active account." });
+    }
+    res.cookie(SESSION_COOKIE, createSessionToken(user.id), {
+      httpOnly: true,
+      sameSite: "lax",
+      path: "/",
+      maxAge: MAX_AGE * 1000,
+    });
+    return res.json({ user, message: `Welcome back, ${user.name.split(" ")[0]}.` });
+  }
+
+  if (action === "signup") {
+    const name = String(body.name ?? "").trim();
+    const email = String(body.email ?? "").trim().toLowerCase();
+    const password = String(body.password ?? "");
+    if (name.length < 2) return res.status(400).json({ error: "Please enter your full name." });
+    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Please enter a valid email address." });
+    if (password.length < 8) return res.status(400).json({ error: "Use at least 8 characters for your password." });
+
+    const { users } = await getCollections();
+    const existing = await users.findOne({ email }, { projection: { id: 1 } });
+    if (existing) return res.status(409).json({ error: "An account with that email already exists." });
+
+    const username = await uniqueUsername(name);
+    let avatarUrl = "/images/author-theo.webp";
+    const avatarDataUrl = String(body.avatarDataUrl ?? "").trim();
+    if (avatarDataUrl.startsWith("data:image/")) {
+      const base64 = avatarDataUrl.split(",")[1];
+      if (base64) {
+        try {
+          const buffer = Buffer.from(base64, "base64");
+          const webp = await sharp(buffer)
+            .resize(400, 400, { fit: "cover" })
+            .webp({ quality: 82 })
+            .toBuffer();
+          await mkdir(path.join(BACKEND_DIR, "uploads"), { recursive: true });
+          const fileName = `avatar-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.webp`;
+          await writeFile(path.join(BACKEND_DIR, "uploads", fileName), webp);
+          avatarUrl = `/uploads/${fileName}`;
+        } catch {
+          return res.status(400).json({ error: "Profile image could not be processed." });
+        }
+      }
+    }
+
+    const id = await getNextSequence("users");
+    await users.insertOne({
+      id,
+      username,
+      email,
+      name,
+      role: "writer",
+      status: "active",
+      bio: "New contributor to Meridian Press.",
+      avatar: avatarUrl,
+      website: null,
+      twitter: null,
+      linkedin: null,
+      passwordHash: hashPassword(password),
+      createdAt: new Date(),
+    });
+    res.cookie(SESSION_COOKIE, createSessionToken(id), {
+      httpOnly: true,
+      sameSite: "lax",
+      path: "/",
+      maxAge: MAX_AGE * 1000,
+    });
+    return res.json({
+      ok: true,
+      message: "Account created. Check your inbox — we sent a verification link.",
+    });
+  }
+
+  return res.status(404).json({ error: "Unknown action." });
+});
+
+app.post("/api/public/:action", async (req, res) => {
+  const { action } = req.params;
+  const body = req.body || {};
+  const cols = await getCollections();
+  const clean = (v, max) => String(v ?? "").trim().slice(0, max);
+
+  if (action === "newsletter") {
+    const email = clean(body.email, 200).toLowerCase();
+    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Enter a valid email address." });
+    const existing = await cols.subscribers.findOne({ email }, { projection: { id: 1 } });
+    if (!existing) {
+      const id = await getNextSequence("subscribers");
+      await cols.subscribers.updateOne(
+        { email },
+        { $setOnInsert: { id, email, createdAt: new Date() } },
+        { upsert: true },
+      );
+    }
+    return res.json({ message: "You are on the list. The next Sunday note arrives on Sunday." });
+  }
+
+  if (action === "message") {
+    const name = clean(body.name, 120);
+    const email = clean(body.email, 200).toLowerCase();
+    const subject = clean(body.subject, 200);
+    const message = clean(body.body, 4000);
+    if (name.length < 2) return res.status(400).json({ error: "Please tell us your name." });
+    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Enter a valid email address." });
+    if (subject.length < 3 || message.length < 10) {
+      return res.status(400).json({ error: "Add a subject and a message of at least 10 characters." });
+    }
+    const id = await getNextSequence("messages");
+    await cols.messages.insertOne({ id, name, email, subject, body: message, read: false, createdAt: new Date() });
+    return res.json({ message: "Thanks — your message is with the editorial desk. We reply within two working days." });
+  }
+
+  if (action === "comment") {
+    const postSlug = clean(body.postSlug, 200);
+    const name = clean(body.name, 120);
+    const email = clean(body.email, 200).toLowerCase();
+    const text = clean(body.body, 2000);
+    const postRow = await cols.posts.findOne({ slug: postSlug }, { projection: { id: 1 } });
+    if (!postRow) return res.status(404).json({ error: "That article could not be found." });
+    if (name.length < 2 || !EMAIL_RE.test(email) || text.length < 3) {
+      return res.status(400).json({ error: "Add your name, a valid email and a comment." });
+    }
+    const id = await getNextSequence("comments");
+    await cols.comments.insertOne({
+      id,
+      postId: postRow.id,
+      name,
+      email,
+      body: text,
+      status: "pending",
+      createdAt: new Date(),
+    });
+    return res.json({ message: "Thanks — your comment is awaiting moderation and will appear shortly." });
+  }
+
+  return res.status(404).json({ error: "Unknown action." });
+});
+
+app.get("/api/admin/:resource", async (req, res) => {
+  const { resource } = req.params;
+  const cols = await getCollections();
+  try {
+    if (resource === "posts") return res.json(await cols.posts.find({}, { projection: { _id: 0 } }).toArray());
+    if (resource === "users") return res.json(await cols.users.find({}, { projection: { _id: 0, passwordHash: 0 } }).toArray());
+    if (resource === "categories") return res.json(await cols.categories.find({}, { projection: { _id: 0 } }).toArray());
+    if (resource === "tags") return res.json(await cols.tags.find({}, { projection: { _id: 0 } }).toArray());
+    if (resource === "media") return res.json(await cols.media.find({}, { projection: { _id: 0 } }).toArray());
+    if (resource === "messages") return res.json(await cols.messages.find({}, { projection: { _id: 0 } }).toArray());
+    if (resource === "pages") return res.json(await cols.pages.find({}, { projection: { _id: 0 } }).toArray());
+    if (resource === "settings") return res.json(await cols.settings.find({}, { projection: { _id: 0 } }).toArray());
+    return res.status(404).json({ error: "Unknown resource." });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/admin/:resource", async (req, res) => {
+  const { resource } = req.params;
+  const cols = await getCollections();
+  const body = req.body || {};
+
+  try {
+    if (resource === "posts") {
+      const title = String(body.title ?? "").trim();
+      if (!title) return res.status(400).json({ error: "A title is required." });
+      const content = markdownToBlocks(String(body.content ?? body.body ?? ""));
+      const excerpt = String(body.excerpt ?? "").trim() || content.find((b) => b.type === "p")?.text.slice(0, 180) || "";
+      const authorId = Number(body.authorId) || 1;
+      const categoryId = Number(body.categoryId) || 1;
+      const slug = await uniqueSlug("posts", title);
+      const id = await getNextSequence("posts");
+      const now = new Date();
+      await cols.posts.insertOne({
+        id,
+        authorId,
+        categoryId,
+        title,
+        slug,
+        excerpt,
+        content,
+        featuredImage: String(body.featuredImage ?? "") || null,
+        featuredAlt: String(body.featuredAlt ?? "") || null,
+        featuredCaption: String(body.featuredCaption ?? "") || null,
+        metaTitle: String(body.metaTitle ?? "").trim() || title.slice(0, 60),
+        metaDescription: String(body.metaDescription ?? "").trim() || excerpt.slice(0, 160),
+        readingTime: Math.max(1, Math.round(wordCount(content) / 200)),
+        status: body.action === "submit" ? "pending" : "draft",
+        feedback: null,
+        isFeatured: false,
+        views: 0,
+        publishedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      return res.status(201).json({
+        post: { id, slug },
+        message: body.action === "submit" ? "Submitted for review." : "Draft created.",
+      });
+    }
+
+    if (resource === "categories") {
+      const name = String(body.name ?? "").trim();
+      if (!name) return res.status(400).json({ error: "A category name is required." });
+      const slug = await uniqueSlug("categories", name);
+      const parentId = body.parentId ? Number(body.parentId) : null;
+      const id = await getNextSequence("categories");
+      await cols.categories.insertOne({
+        id,
+        name,
+        slug,
+        description: String(body.description ?? "").trim(),
+        parentId: parentId && Number.isFinite(parentId) ? parentId : null,
+        createdAt: new Date(),
+      });
+      return res.status(201).json({ category: { id, slug }, message: "Category created." });
+    }
+
+    if (resource === "tags") {
+      const name = String(body.name ?? "").trim();
+      if (!name) return res.status(400).json({ error: "A tag name is required." });
+      const slug = await uniqueSlug("tags", name);
+      const id = await getNextSequence("tags");
+      await cols.tags.insertOne({ id, name, slug });
+      return res.status(201).json({ tag: { id, name, slug } });
+    }
+
+    if (resource === "users") {
+      const name = String(body.name ?? "").trim();
+      const email = String(body.email ?? "").trim().toLowerCase();
+      const password = String(body.password ?? "");
+      if (name.length < 2 || !email.includes("@") || password.length < 8) {
+        return res.status(400).json({ error: "Name, a valid email and an 8+ character password are required." });
+      }
+      const id = await getNextSequence("users");
+      await cols.users.insertOne({
+        id,
+        username: await uniqueUsername(name),
+        name,
+        email,
+        role: "writer",
+        status: "active",
+        bio: String(body.bio ?? "").trim(),
+        avatar: String(body.avatar ?? "") || "/images/author-theo.webp",
+        website: null,
+        twitter: null,
+        linkedin: null,
+        passwordHash: hashPassword(password),
+        createdAt: new Date(),
+      });
+      return res.status(201).json({ user: { id, name, email } });
+    }
+
+    if (resource === "media") {
+      let url = String(body.url ?? "").trim();
+      let width = Number(body.width) || 1200;
+      let height = Number(body.height) || 800;
+      const dataUrl = String(body.dataUrl ?? "").trim();
+
+      if (dataUrl) {
+        const base64 = dataUrl.split(",")[1];
+        if (!base64) return res.status(400).json({ error: "Invalid image data." });
+        const buffer = Buffer.from(base64, "base64");
+        try {
+          const metadata = await sharp(buffer).metadata();
+          const webp = await sharp(buffer)
+            .resize({ width: 1600, withoutEnlargement: true })
+            .webp({ quality: 82 })
+            .toBuffer();
+          await mkdir(path.join(BACKEND_DIR, "uploads"), { recursive: true });
+          const fileName = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}.webp`;
+          await writeFile(path.join(BACKEND_DIR, "uploads", fileName), webp);
+          url = `/uploads/${fileName}`;
+          width = metadata.width ?? width;
+          height = metadata.height ?? height;
+        } catch {
+          return res.status(400).json({ error: "That file could not be converted to WebP." });
+        }
+      }
+
+      if (!url) return res.status(400).json({ error: "An image URL or upload is required." });
+      const id = await getNextSequence("media");
+      await cols.media.insertOne({
+        id,
+        url,
+        alt: String(body.alt ?? "").trim(),
+        caption: String(body.caption ?? "").trim() || null,
+        width,
+        height,
+        format: dataUrl ? "webp" : String(body.format ?? "webp").toLowerCase(),
+        createdAt: new Date(),
+      });
+      return res.status(201).json({ media: { id, url } });
+    }
+
+    return res.status(404).json({ error: "Unknown resource." });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+app.patch("/api/admin/:resource", async (req, res) => {
+  const { resource } = req.params;
+  const cols = await getCollections();
+  const id = String(req.query.id ?? "");
+  const body = req.body || {};
+  const numericId = Number(id);
+
+  try {
+    if (resource === "posts") {
+      if (!Number.isFinite(numericId)) return res.status(400).json({ error: "A valid post id is required." });
+      const current = await cols.posts.findOne({ id: numericId });
+      if (!current) return res.status(404).json({ error: "Post not found." });
+      const action = String(body.action ?? "");
+
+      if (action === "delete") {
+        await cols.postTags.deleteMany({ postId: numericId });
+        await cols.comments.deleteMany({ postId: numericId });
+        await cols.posts.deleteOne({ id: numericId });
+        return res.json({ message: "Post deleted." });
+      }
+      if (action === "approve") {
+        await cols.posts.updateOne({ id: numericId }, { $set: { status: "published", publishedAt: new Date(), updatedAt: new Date(), feedback: null } });
+        return res.json({ message: "Post approved and published." });
+      }
+      if (action === "reject") {
+        const feedback = String(body.feedback ?? "").trim() || "Please revise the article and resubmit.";
+        await cols.posts.updateOne({ id: numericId }, { $set: { status: "rejected", feedback, updatedAt: new Date() } });
+        return res.json({ message: "Post rejected with feedback." });
+      }
+      if (action === "submit" && body.title === undefined && body.content === undefined) {
+        await cols.posts.updateOne({ id: numericId }, { $set: { status: "pending", feedback: null, updatedAt: new Date() } });
+        return res.json({ message: "Submitted for review." });
+      }
+      if (action === "toggle-featured") {
+        await cols.posts.updateOne({ id: numericId }, { $set: { isFeatured: !current.isFeatured, updatedAt: new Date() } });
+        return res.json({ message: "Featured flag updated." });
+      }
+      if (action === "move-to-draft") {
+        await cols.posts.updateOne({ id: numericId }, { $set: { status: "draft", publishedAt: null, updatedAt: new Date() } });
+        return res.json({ message: "Moved back to drafts." });
+      }
+
+      const contentInput = body.content !== undefined ? String(body.content) : null;
+      const content = contentInput !== null ? markdownToBlocks(contentInput) : current.content;
+      const title = String(body.title ?? current.title).trim() || current.title;
+      const slug = body.slug !== undefined ? await uniqueSlug("posts", String(body.slug), numericId) : current.slug;
+      const tagIds = Array.isArray(body.tags) && body.tags.length ? await ensureTags(body.tags.map(String)) : null;
+
+      await cols.posts.updateOne(
+        { id: numericId },
+        {
+          $set: {
+            title,
+            slug,
+            excerpt: String(body.excerpt ?? current.excerpt).trim(),
+            content,
+            categoryId: body.categoryId ? Number(body.categoryId) : current.categoryId,
+            featuredImage: body.featuredImage !== undefined ? String(body.featuredImage).trim() || null : current.featuredImage,
+            featuredAlt: body.featuredAlt !== undefined ? String(body.featuredAlt).trim() : current.featuredAlt ?? "",
+            featuredCaption: body.featuredCaption !== undefined ? String(body.featuredCaption).trim() : current.featuredCaption ?? "",
+            metaTitle: String(body.metaTitle ?? current.metaTitle).trim(),
+            metaDescription: String(body.metaDescription ?? current.metaDescription).trim(),
+            status: action === "submit" ? "pending" : body.status ? String(body.status) : current.status,
+            feedback: action === "submit" ? null : current.feedback,
+            isFeatured: body.isFeatured !== undefined ? Boolean(body.isFeatured) : current.isFeatured,
+            readingTime: Math.max(1, Math.round(wordCount(content) / 200)),
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      if (tagIds) {
+        await cols.postTags.deleteMany({ postId: numericId });
+        if (tagIds.length) {
+          await cols.postTags.insertMany(tagIds.map((tagId) => ({ postId: numericId, tagId })));
+        }
+      }
+      return res.json({ message: "Post updated." });
+    }
+
+    if (resource === "users") {
+      if (!Number.isFinite(numericId)) return res.status(400).json({ error: "A valid user id is required." });
+      const action = String(body.action ?? "");
+      if (action === "block") {
+        await cols.users.updateOne({ id: numericId }, { $set: { status: "blocked" } });
+        return res.json({ message: "Writer blocked." });
+      }
+      if (action === "approve") {
+        await cols.users.updateOne({ id: numericId }, { $set: { status: "active" } });
+        return res.json({ message: "Writer activated." });
+      }
+      if (action === "make-admin") {
+        await cols.users.updateOne({ id: numericId }, { $set: { role: "admin" } });
+        return res.json({ message: "Role updated to admin." });
+      }
+      if (action === "delete") {
+        const postRows = await cols.posts.find({ authorId: numericId }, { projection: { id: 1 } }).toArray();
+        const postIds = postRows.map((r) => r.id);
+        if (postIds.length) {
+          await cols.postTags.deleteMany({ postId: { $in: postIds } });
+          await cols.comments.deleteMany({ postId: { $in: postIds } });
+          await cols.posts.deleteMany({ id: { $in: postIds } });
+        }
+        await cols.users.deleteOne({ id: numericId });
+        return res.json({ message: "Writer and their posts were deleted." });
+      }
+      const updates = {};
+      if (body.name !== undefined) updates.name = String(body.name);
+      if (body.bio !== undefined) updates.bio = String(body.bio);
+      if (body.website !== undefined) updates.website = String(body.website);
+      if (body.twitter !== undefined) updates.twitter = String(body.twitter);
+      if (body.linkedin !== undefined) updates.linkedin = String(body.linkedin);
+      if (body.avatar !== undefined) updates.avatar = String(body.avatar);
+      const avatarDataUrl = String(body.avatarDataUrl ?? "").trim();
+      if (avatarDataUrl.startsWith("data:image/")) {
+        const base64 = avatarDataUrl.split(",")[1];
+        if (base64) {
+          try {
+            const buffer = Buffer.from(base64, "base64");
+            const webp = await sharp(buffer)
+              .resize(400, 400, { fit: "cover" })
+              .webp({ quality: 82 })
+              .toBuffer();
+            await mkdir(path.join(BACKEND_DIR, "uploads"), { recursive: true });
+            const fileName = `avatar-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.webp`;
+            await writeFile(path.join(BACKEND_DIR, "uploads", fileName), webp);
+            updates.avatar = `/uploads/${fileName}`;
+          } catch {
+            return res.status(400).json({ error: "Profile image could not be processed." });
+          }
+        }
+      }
+      if (body.email !== undefined) updates.email = String(body.email).toLowerCase();
+      if (body.password) updates.passwordHash = hashPassword(String(body.password));
+      if (Object.keys(updates).length) await cols.users.updateOne({ id: numericId }, { $set: updates });
+      return res.json({ message: "Profile updated.", avatar: updates.avatar });
+    }
+
+    if (resource === "categories") {
+      if (!Number.isFinite(numericId)) return res.status(400).json({ error: "A valid category id is required." });
+      if (String(body.action ?? "") === "delete") {
+        const current = await cols.categories.findOne({ id: numericId });
+        if (!current) return res.status(404).json({ error: "Category not found." });
+        await cols.categories.updateMany({ parentId: numericId }, { $set: { parentId: current.parentId } });
+        const fallback = current.parentId
+          ? await cols.categories.findOne({ parentId: current.parentId }, { projection: { id: 1 } })
+          : await cols.categories.findOne({ parentId: null }, { projection: { id: 1 } });
+        await cols.posts.updateMany({ categoryId: numericId }, { $set: { categoryId: current.parentId ?? fallback?.id ?? 1 } });
+        await cols.categories.deleteOne({ id: numericId });
+        return res.json({ message: "Category deleted. Its articles were moved." });
+      }
+      const updates = {};
+      if (body.name !== undefined) updates.name = String(body.name).trim();
+      if (body.description !== undefined) updates.description = String(body.description).trim();
+      if (body.parentId !== undefined) updates.parentId = body.parentId ? Number(body.parentId) : null;
+      if (Object.keys(updates).length) await cols.categories.updateOne({ id: numericId }, { $set: updates });
+      return res.json({ message: "Category updated." });
+    }
+
+    if (resource === "tags") {
+      if (!Number.isFinite(numericId)) return res.status(400).json({ error: "A valid tag id is required." });
+      if (String(body.action ?? "") === "delete") {
+        await cols.postTags.deleteMany({ tagId: numericId });
+        await cols.tags.deleteOne({ id: numericId });
+        return res.json({ message: "Tag deleted." });
+      }
+      await cols.tags.updateOne({ id: numericId }, { $set: { name: String(body.name ?? "").trim() } });
+      return res.json({ message: "Tag updated." });
+    }
+
+    if (resource === "media") {
+      if (!Number.isFinite(numericId)) return res.status(400).json({ error: "A valid media id is required." });
+      if (String(body.action ?? "") === "delete") {
+        await cols.media.deleteOne({ id: numericId });
+        return res.json({ message: "Media deleted." });
+      }
+      const updates = {};
+      if (body.url !== undefined) updates.url = String(body.url).trim();
+      if (body.alt !== undefined) updates.alt = String(body.alt).trim();
+      if (body.caption !== undefined) updates.caption = String(body.caption).trim();
+      if (Object.keys(updates).length) await cols.media.updateOne({ id: numericId }, { $set: updates });
+      return res.json({ message: "Media updated." });
+    }
+
+    if (resource === "messages") {
+      if (!Number.isFinite(numericId)) return res.status(400).json({ error: "A valid message id is required." });
+      if (String(body.action ?? "") === "delete") {
+        await cols.messages.deleteOne({ id: numericId });
+        return res.json({ message: "Message deleted." });
+      }
+      await cols.messages.updateOne({ id: numericId }, { $set: { read: body.read !== undefined ? Boolean(body.read) : true } });
+      return res.json({ message: "Message updated." });
+    }
+
+    if (resource === "pages") {
+      const updates = { updatedAt: new Date() };
+      if (body.title !== undefined) updates.title = String(body.title).trim();
+      if (body.description !== undefined) updates.description = String(body.description).trim();
+      if (body.content !== undefined) updates.content = markdownToBlocks(String(body.content));
+      await cols.pages.updateOne({ slug: id }, { $set: updates });
+      return res.json({ message: "Page updated." });
+    }
+
+    if (resource === "settings") {
+      const updates = body.settings ?? body;
+      for (const [key, value] of Object.entries(updates)) {
+        if (typeof value === "boolean" || typeof value === "string" || typeof value === "number") {
+          await cols.settings.updateOne({ key }, { $set: { key, value: String(value) } }, { upsert: true });
+        }
+      }
+      return res.json({ message: "Settings saved." });
+    }
+
+    return res.status(404).json({ error: "Unknown resource." });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+app.delete("/api/admin/:resource", async (req, res) => {
+  const { resource } = req.params;
+  const cols = await getCollections();
+  const numeric = Number(req.query.id ?? "");
+  if (!Number.isFinite(numeric)) return res.status(400).json({ error: "A valid id is required." });
+
+  try {
+    if (resource === "posts") {
+      await cols.postTags.deleteMany({ postId: numeric });
+      await cols.comments.deleteMany({ postId: numeric });
+      await cols.posts.deleteOne({ id: numeric });
+      return res.json({ message: "Post deleted." });
+    }
+    if (resource === "users") {
+      await cols.users.deleteOne({ id: numeric });
+      return res.json({ message: "Writer deleted." });
+    }
+    if (resource === "categories") {
+      await cols.categories.deleteOne({ id: numeric });
+      return res.json({ message: "Category deleted." });
+    }
+    if (resource === "tags") {
+      await cols.postTags.deleteMany({ tagId: numeric });
+      await cols.tags.deleteOne({ id: numeric });
+      return res.json({ message: "Tag deleted." });
+    }
+    if (resource === "media") {
+      await cols.media.deleteOne({ id: numeric });
+      return res.json({ message: "Media deleted." });
+    }
+    if (resource === "messages") {
+      await cols.messages.deleteOne({ id: numeric });
+      return res.json({ message: "Message deleted." });
+    }
+    return res.status(404).json({ error: "Unknown resource." });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+app.get("/ads.txt", async (_req, res) => {
+  const { settings } = await getCollections();
+  const row = await settings.findOne({ key: "ads_txt" });
+  res.type("text/plain").send(row?.value ?? "google.com, pub-0000000000000000, DIRECT, f08c47fec0942fa0");
+});
+
+app.get("/robots.txt", (_req, res) => {
+  res.type("text/plain").send("User-agent: *\nAllow: /\nDisallow: /admin/\nDisallow: /writer/\nSitemap: /sitemap.xml\n");
+});
+
+app.get("/sitemap.xml", async (req, res) => {
+  const catalog = await loadCatalog();
+  const origin = `${req.protocol}://${req.get("host")}`;
+  const urls = [
+    `${origin}/`,
+    `${origin}/about`,
+    `${origin}/contact`,
+    `${origin}/privacy-policy`,
+    `${origin}/terms`,
+    `${origin}/disclaimer`,
+    ...catalog.categories.map((c) => `${origin}/category/${c.slug}`),
+    ...catalog.posts.filter((p) => p.status === "published").map((p) => `${origin}/blog/${p.slug}`),
+  ];
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls
+    .map((u) => `  <url><loc>${u}</loc></url>`)
+    .join("\n")}\n</urlset>`;
+  res.type("application/xml").send(xml);
+});
+
+const distDir = path.join(ROOT_DIR, "frontend", "dist");
+if (existsSync(path.join(distDir, "index.html"))) {
+  app.use(express.static(distDir));
+  app.get(/^(?!\/api).*/, (_req, res) => {
+    res.sendFile(path.join(distDir, "index.html"));
+  });
+}
+
+app.listen(PORT, () => {
+  console.log(`Meridian Press API server running on http://localhost:${PORT}`);
+});
