@@ -29,6 +29,7 @@ const ALLOWED_ORIGINS = CLIENT_URL.split(",")
   .filter(Boolean);
 const SESSION_COOKIE = "meridian_session";
 const CSRF_COOKIE = "meridian_csrf";
+const SESSION_IDLE_MS = 30 * 60 * 1000;
 const MAX_AGE = 60 * 60 * 24 * 7;
 const RESET_TTL_MS = 30 * 60 * 1000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -39,7 +40,7 @@ function sessionCookieOptions() {
     sameSite: IS_PROD ? "none" : "lax",
     secure: IS_PROD,
     path: "/",
-    maxAge: MAX_AGE * 1000,
+    maxAge: SESSION_IDLE_MS,
   };
 }
 
@@ -333,7 +334,7 @@ function sign(value) {
 }
 
 function createSessionToken(uid) {
-  const payload = { uid, exp: Date.now() + MAX_AGE * 1000 };
+  const payload = { uid, exp: Date.now() + SESSION_IDLE_MS };
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
   return `${body}.${sign(body)}`;
 }
@@ -950,6 +951,9 @@ async function loadCatalog() {
     media: mediaRows.map((row) => ({
       id: row.id,
       ownerId: row.ownerId ?? null,
+      uploaderName: row.ownerId
+        ? (userMap.get(row.ownerId)?.name ?? "Unknown")
+        : "Admin / Legacy",
       url: row.url,
       alt: row.alt ?? "",
       caption: row.caption ?? null,
@@ -1364,25 +1368,58 @@ function sanitizeCatalogForUser(catalog, user) {
 app.get("/api/catalog", async (req, res) => {
   try {
     const catalog = await loadCatalog();
-    const uid = verifySessionToken(req.cookies?.[SESSION_COOKIE]);
+    const rawCookie = req.cookies?.[SESSION_COOKIE];
+    const uid = verifySessionToken(rawCookie);
     const user = uid
       ? catalog.users.find((u) => u.id === uid && u.status === "active") ?? null
       : null;
+    if (user) {
+      res.cookie(SESSION_COOKIE, createSessionToken(user.id), sessionCookieOptions());
+    } else if (rawCookie) {
+      res.clearCookie(SESSION_COOKIE, {
+        path: "/",
+        sameSite: IS_PROD ? "none" : "lax",
+        secure: IS_PROD,
+      });
+    }
     res.json({ catalog: sanitizeCatalogForUser(catalog, user), user });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-async function getSessionUser(req) {
-  const uid = verifySessionToken(req.cookies?.[SESSION_COOKIE]);
-  if (!uid) return null;
+async function getSessionUser(req, res = null) {
+  const rawCookie = req.cookies?.[SESSION_COOKIE];
+  const uid = verifySessionToken(rawCookie);
+  if (!uid) {
+    if (rawCookie && res) {
+      res.clearCookie(SESSION_COOKIE, {
+        path: "/",
+        sameSite: IS_PROD ? "none" : "lax",
+        secure: IS_PROD,
+      });
+    }
+    return null;
+  }
   const { users } = await getCollections();
   const row = await users.findOne(
     { id: uid, status: "active" },
     { projection: { _id: 0, passwordHash: 0 } },
   );
-  return row ?? null;
+  if (!row) {
+    if (res) {
+      res.clearCookie(SESSION_COOKIE, {
+        path: "/",
+        sameSite: IS_PROD ? "none" : "lax",
+        secure: IS_PROD,
+      });
+    }
+    return null;
+  }
+  if (res) {
+    res.cookie(SESSION_COOKIE, createSessionToken(row.id), sessionCookieOptions());
+  }
+  return row;
 }
 
 app.post("/api/auth/:action", authRateLimit, async (req, res) => {
@@ -1722,7 +1759,7 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
 });
 
 app.get("/api/admin/:resource", async (req, res) => {
-  const sessionUser = await getSessionUser(req);
+  const sessionUser = await getSessionUser(req, res);
   if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const { resource } = req.params;
   const isAdmin = sessionUser.role === "admin";
@@ -1752,7 +1789,7 @@ app.get("/api/admin/:resource", async (req, res) => {
 });
 
 app.post("/api/admin/:resource", async (req, res) => {
-  const sessionUser = await getSessionUser(req);
+  const sessionUser = await getSessionUser(req, res);
   if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const isAdmin = sessionUser.role === "admin";
   if (!isAdmin && sessionUser.emailVerified === false) {
@@ -1920,7 +1957,7 @@ app.post("/api/admin/:resource", async (req, res) => {
 });
 
 app.patch("/api/admin/:resource", async (req, res) => {
-  const sessionUser = await getSessionUser(req);
+  const sessionUser = await getSessionUser(req, res);
   if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const isAdmin = sessionUser.role === "admin";
   const { resource } = req.params;
@@ -2032,9 +2069,13 @@ app.patch("/api/admin/:resource", async (req, res) => {
         await cols.users.updateOne({ id: numericId }, { $set: { status: "blocked" } });
         return res.json({ message: "Writer blocked." });
       }
-      if (action === "approve") {
+      if (action === "deactivate") {
+        await cols.users.updateOne({ id: numericId }, { $set: { status: "inactive" } });
+        return res.json({ message: "Writer set to inactive." });
+      }
+      if (action === "activate" || action === "approve") {
         await cols.users.updateOne({ id: numericId }, { $set: { status: "active" } });
-        return res.json({ message: "Writer activated." });
+        return res.json({ message: "Writer set to active." });
       }
       if (action === "make-admin") {
         await cols.users.updateOne({ id: numericId }, { $set: { role: "admin" } });
@@ -2172,7 +2213,7 @@ app.patch("/api/admin/:resource", async (req, res) => {
 });
 
 app.delete("/api/admin/:resource", async (req, res) => {
-  const sessionUser = await getSessionUser(req);
+  const sessionUser = await getSessionUser(req, res);
   if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const isAdmin = sessionUser.role === "admin";
   const { resource } = req.params;
