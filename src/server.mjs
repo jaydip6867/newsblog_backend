@@ -462,6 +462,10 @@ function markdownToBlocks(markdown) {
       flushParagraph();
       flushList();
       blocks.push({ type: "ad" });
+    } else if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+      flushParagraph();
+      flushList();
+      blocks.push({ type: "hr" });
     } else if (imageMatch) {
       flushParagraph();
       flushList();
