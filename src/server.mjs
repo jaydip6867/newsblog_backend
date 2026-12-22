@@ -29,6 +29,7 @@ const ALLOWED_ORIGINS = CLIENT_URL.split(",")
   .filter(Boolean);
 const SESSION_COOKIE = "meridian_session";
 const CSRF_COOKIE = "meridian_csrf";
+const SESSION_IDLE_MS = 30 * 60 * 1000;
 const MAX_AGE = 60 * 60 * 24 * 7;
 const RESET_TTL_MS = 30 * 60 * 1000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -39,7 +40,7 @@ function sessionCookieOptions() {
     sameSite: IS_PROD ? "none" : "lax",
     secure: IS_PROD,
     path: "/",
-    maxAge: MAX_AGE * 1000,
+    maxAge: SESSION_IDLE_MS,
   };
 }
 
@@ -333,7 +334,7 @@ function sign(value) {
 }
 
 function createSessionToken(uid) {
-  const payload = { uid, exp: Date.now() + MAX_AGE * 1000 };
+  const payload = { uid, exp: Date.now() + SESSION_IDLE_MS };
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
   return `${body}.${sign(body)}`;
 }
@@ -370,7 +371,7 @@ function blocksToPlainText(blocks) {
     .map((block) => {
       if (block.type === "list" || block.type === "ul" || block.type === "ol") return (block.items || []).join(" ");
       if (block.type === "table") {
-        return [...(block.headers || []), ...(block.rows || []).flat()].join(" ");
+        return [...(block.head || block.headers || []), ...(block.rows || []).flat()].join(" ");
       }
       if (block.type === "code") return block.code || "";
       if (block.type === "image") return block.alt || block.caption || "";
@@ -405,7 +406,16 @@ function markdownToBlocks(markdown) {
     listItems = [];
   };
 
-  for (const rawLine of lines) {
+  const splitTableRow = (row) =>
+    row
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((cell) => cell.trim());
+  const isTableSep = (row) => /^\|[\s:|-]+\|$/.test(row.trim()) && row.includes("-");
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const rawLine = lines[idx];
     const line = rawLine.replace(/\t/g, "  ").trimEnd();
     if (line.startsWith("```")) {
       flushParagraph();
@@ -431,6 +441,21 @@ function markdownToBlocks(markdown) {
       flushList();
       continue;
     }
+    if (trimmed.startsWith("|")) {
+      flushParagraph();
+      flushList();
+      const tableLines = [];
+      while (idx < lines.length && lines[idx].trim().startsWith("|")) {
+        tableLines.push(lines[idx].trim());
+        idx++;
+      }
+      idx--;
+      const dataRows = tableLines.filter((r) => !isTableSep(r));
+      const head = dataRows[0] ? splitTableRow(dataRows[0]) : [];
+      const rows = dataRows.slice(1).map(splitTableRow);
+      blocks.push({ type: "table", head, rows });
+      continue;
+    }
     const ulMatch = line.match(/^(\s*)[-*]\s+(.*)$/);
     const olMatch = line.match(/^(\s*)\d+\.\s+(.*)$/);
     const imageMatch = trimmed.match(/^!\[(.*?)\]\((.*?)(?:\s+"(.*?)")?\)$/);
@@ -438,6 +463,10 @@ function markdownToBlocks(markdown) {
       flushParagraph();
       flushList();
       blocks.push({ type: "ad" });
+    } else if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+      flushParagraph();
+      flushList();
+      blocks.push({ type: "hr" });
     } else if (imageMatch) {
       flushParagraph();
       flushList();
@@ -922,6 +951,9 @@ async function loadCatalog() {
     media: mediaRows.map((row) => ({
       id: row.id,
       ownerId: row.ownerId ?? null,
+      uploaderName: row.ownerId
+        ? (userMap.get(row.ownerId)?.name ?? "Unknown")
+        : "Admin / Legacy",
       url: row.url,
       alt: row.alt ?? "",
       caption: row.caption ?? null,
@@ -1336,25 +1368,60 @@ function sanitizeCatalogForUser(catalog, user) {
 app.get("/api/catalog", async (req, res) => {
   try {
     const catalog = await loadCatalog();
-    const uid = verifySessionToken(req.cookies?.[SESSION_COOKIE]);
+    const rawCookie = req.cookies?.[SESSION_COOKIE];
+    const uid = verifySessionToken(rawCookie);
     const user = uid
       ? catalog.users.find((u) => u.id === uid && u.status === "active") ?? null
       : null;
+    if (user) {
+      if (req.query.passive !== "1") {
+        res.cookie(SESSION_COOKIE, createSessionToken(user.id), sessionCookieOptions());
+      }
+    } else if (rawCookie) {
+      res.clearCookie(SESSION_COOKIE, {
+        path: "/",
+        sameSite: IS_PROD ? "none" : "lax",
+        secure: IS_PROD,
+      });
+    }
     res.json({ catalog: sanitizeCatalogForUser(catalog, user), user });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-async function getSessionUser(req) {
-  const uid = verifySessionToken(req.cookies?.[SESSION_COOKIE]);
-  if (!uid) return null;
+async function getSessionUser(req, res = null) {
+  const rawCookie = req.cookies?.[SESSION_COOKIE];
+  const uid = verifySessionToken(rawCookie);
+  if (!uid) {
+    if (rawCookie && res) {
+      res.clearCookie(SESSION_COOKIE, {
+        path: "/",
+        sameSite: IS_PROD ? "none" : "lax",
+        secure: IS_PROD,
+      });
+    }
+    return null;
+  }
   const { users } = await getCollections();
   const row = await users.findOne(
     { id: uid, status: "active" },
     { projection: { _id: 0, passwordHash: 0 } },
   );
-  return row ?? null;
+  if (!row) {
+    if (res) {
+      res.clearCookie(SESSION_COOKIE, {
+        path: "/",
+        sameSite: IS_PROD ? "none" : "lax",
+        secure: IS_PROD,
+      });
+    }
+    return null;
+  }
+  if (res) {
+    res.cookie(SESSION_COOKIE, createSessionToken(row.id), sessionCookieOptions());
+  }
+  return row;
 }
 
 app.post("/api/auth/:action", authRateLimit, async (req, res) => {
@@ -1694,7 +1761,7 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
 });
 
 app.get("/api/admin/:resource", async (req, res) => {
-  const sessionUser = await getSessionUser(req);
+  const sessionUser = await getSessionUser(req, res);
   if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const { resource } = req.params;
   const isAdmin = sessionUser.role === "admin";
@@ -1724,7 +1791,7 @@ app.get("/api/admin/:resource", async (req, res) => {
 });
 
 app.post("/api/admin/:resource", async (req, res) => {
-  const sessionUser = await getSessionUser(req);
+  const sessionUser = await getSessionUser(req, res);
   if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const isAdmin = sessionUser.role === "admin";
   if (!isAdmin && sessionUser.emailVerified === false) {
@@ -1744,9 +1811,9 @@ app.post("/api/admin/:resource", async (req, res) => {
       const rawTags = Array.isArray(body.tags)
         ? body.tags.map((t) => String(t ?? "").trim()).filter((t) => t.length >= 2)
         : [];
-      if (body.action === "submit" && rawTags.length === 0) {
+      if (rawTags.length === 0) {
         return res.status(400).json({
-          error: "Add at least one tag (keyword for search) before submitting for review.",
+          error: "Add at least one tag (keyword for search) — tags are required.",
         });
       }
       const content = markdownToBlocks(String(body.content ?? body.body ?? ""));
@@ -1892,7 +1959,7 @@ app.post("/api/admin/:resource", async (req, res) => {
 });
 
 app.patch("/api/admin/:resource", async (req, res) => {
-  const sessionUser = await getSessionUser(req);
+  const sessionUser = await getSessionUser(req, res);
   if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const isAdmin = sessionUser.role === "admin";
   const { resource } = req.params;
@@ -1952,9 +2019,9 @@ app.patch("/api/admin/:resource", async (req, res) => {
       const rawTags = Array.isArray(body.tags)
         ? body.tags.map((t) => String(t ?? "").trim()).filter((t) => t.length >= 2)
         : null;
-      if (action === "submit" && rawTags !== null && rawTags.length === 0) {
+      if (rawTags !== null && rawTags.length === 0) {
         return res.status(400).json({
-          error: "Add at least one tag (keyword for search) before submitting for review.",
+          error: "Add at least one tag (keyword for search) — tags are required.",
         });
       }
       const tagIds = rawTags && rawTags.length ? await ensureTags(rawTags) : null;
@@ -2001,16 +2068,27 @@ app.patch("/api/admin/:resource", async (req, res) => {
         return res.status(403).json({ error: "Admin access required for this action." });
       }
       if (action === "block") {
+        const target = await cols.users.findOne({ id: numericId }, { projection: { role: 1 } });
+        if (target?.role === "admin") {
+          return res.status(400).json({ error: "Admin accounts cannot be blocked or set inactive." });
+        }
         await cols.users.updateOne({ id: numericId }, { $set: { status: "blocked" } });
         return res.json({ message: "Writer blocked." });
       }
-      if (action === "approve") {
+      if (action === "deactivate") {
+        const target = await cols.users.findOne({ id: numericId }, { projection: { role: 1 } });
+        if (target?.role === "admin") {
+          return res.status(400).json({ error: "Admin accounts cannot be set inactive." });
+        }
+        await cols.users.updateOne({ id: numericId }, { $set: { status: "inactive" } });
+        return res.json({ message: "Writer set to inactive." });
+      }
+      if (action === "activate" || action === "approve") {
         await cols.users.updateOne({ id: numericId }, { $set: { status: "active" } });
-        return res.json({ message: "Writer activated." });
+        return res.json({ message: "Writer set to active." });
       }
       if (action === "make-admin") {
-        await cols.users.updateOne({ id: numericId }, { $set: { role: "admin" } });
-        return res.json({ message: "Role updated to admin." });
+        return res.status(403).json({ error: "Promoting writers to admin is disabled." });
       }
       if (action === "delete") {
         const postRows = await cols.posts.find({ authorId: numericId }, { projection: { id: 1 } }).toArray();
@@ -2129,7 +2207,50 @@ app.patch("/api/admin/:resource", async (req, res) => {
 
     if (resource === "settings") {
       const updates = body.settings ?? body;
+      const normalizeSlot = (raw) => {
+        if (!raw || typeof raw !== "object") return null;
+        const postId = Number(raw.postId);
+        if (!Number.isFinite(postId) || postId <= 0) return null;
+        const timeless = Boolean(raw.timeless);
+        const startRaw = typeof raw.startAt === "string" && raw.startAt.trim() ? raw.startAt.trim() : null;
+        const endRaw = !timeless && typeof raw.endAt === "string" && raw.endAt.trim() ? raw.endAt.trim() : null;
+        const startAt = startRaw && Number.isFinite(Date.parse(startRaw)) ? new Date(startRaw).toISOString() : null;
+        const endAt = endRaw && Number.isFinite(Date.parse(endRaw)) ? new Date(endRaw).toISOString() : null;
+        return { postId, startAt, endAt, timeless };
+      };
       for (const [key, value] of Object.entries(updates)) {
+        if (key === "site_curation") {
+          try {
+            const parsed = typeof value === "string" ? JSON.parse(value) : value;
+            if (!parsed || typeof parsed !== "object") {
+              return res.status(400).json({ error: "Invalid site_curation payload." });
+            }
+            const categories = {};
+            if (parsed.categories && typeof parsed.categories === "object") {
+              for (const [catKey, slotsRaw] of Object.entries(parsed.categories)) {
+                if (!Array.isArray(slotsRaw)) continue;
+                const clean = slotsRaw.map(normalizeSlot).filter(Boolean).slice(0, 3);
+                if (clean.length) categories[String(catKey)] = clean;
+              }
+            }
+            const sanitized = {
+              hero: normalizeSlot(parsed.hero),
+              categories,
+              homeCategoryOrder: Array.isArray(parsed.homeCategoryOrder)
+                ? parsed.homeCategoryOrder.map(Number).filter((id) => Number.isFinite(id) && id > 0)
+                : [],
+              updatedAt: new Date().toISOString(),
+            };
+            await cols.settings.updateOne(
+              { key: "site_curation" },
+              { $set: { key: "site_curation", value: JSON.stringify(sanitized) } },
+              { upsert: true },
+            );
+          } catch {
+            return res.status(400).json({ error: "Invalid site_curation JSON." });
+          }
+          continue;
+        }
         if (typeof value === "boolean" || typeof value === "string" || typeof value === "number") {
           await cols.settings.updateOne({ key }, { $set: { key, value: String(value) } }, { upsert: true });
         }
@@ -2144,7 +2265,7 @@ app.patch("/api/admin/:resource", async (req, res) => {
 });
 
 app.delete("/api/admin/:resource", async (req, res) => {
-  const sessionUser = await getSessionUser(req);
+  const sessionUser = await getSessionUser(req, res);
   if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const isAdmin = sessionUser.role === "admin";
   const { resource } = req.params;
