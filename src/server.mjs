@@ -2205,7 +2205,50 @@ app.patch("/api/admin/:resource", async (req, res) => {
 
     if (resource === "settings") {
       const updates = body.settings ?? body;
+      const normalizeSlot = (raw) => {
+        if (!raw || typeof raw !== "object") return null;
+        const postId = Number(raw.postId);
+        if (!Number.isFinite(postId) || postId <= 0) return null;
+        const timeless = Boolean(raw.timeless);
+        const startRaw = typeof raw.startAt === "string" && raw.startAt.trim() ? raw.startAt.trim() : null;
+        const endRaw = !timeless && typeof raw.endAt === "string" && raw.endAt.trim() ? raw.endAt.trim() : null;
+        const startAt = startRaw && Number.isFinite(Date.parse(startRaw)) ? new Date(startRaw).toISOString() : null;
+        const endAt = endRaw && Number.isFinite(Date.parse(endRaw)) ? new Date(endRaw).toISOString() : null;
+        return { postId, startAt, endAt, timeless };
+      };
       for (const [key, value] of Object.entries(updates)) {
+        if (key === "site_curation") {
+          try {
+            const parsed = typeof value === "string" ? JSON.parse(value) : value;
+            if (!parsed || typeof parsed !== "object") {
+              return res.status(400).json({ error: "Invalid site_curation payload." });
+            }
+            const categories = {};
+            if (parsed.categories && typeof parsed.categories === "object") {
+              for (const [catKey, slotsRaw] of Object.entries(parsed.categories)) {
+                if (!Array.isArray(slotsRaw)) continue;
+                const clean = slotsRaw.map(normalizeSlot).filter(Boolean).slice(0, 3);
+                if (clean.length) categories[String(catKey)] = clean;
+              }
+            }
+            const sanitized = {
+              hero: normalizeSlot(parsed.hero),
+              categories,
+              homeCategoryOrder: Array.isArray(parsed.homeCategoryOrder)
+                ? parsed.homeCategoryOrder.map(Number).filter((id) => Number.isFinite(id) && id > 0)
+                : [],
+              updatedAt: new Date().toISOString(),
+            };
+            await cols.settings.updateOne(
+              { key: "site_curation" },
+              { $set: { key: "site_curation", value: JSON.stringify(sanitized) } },
+              { upsert: true },
+            );
+          } catch {
+            return res.status(400).json({ error: "Invalid site_curation JSON." });
+          }
+          continue;
+        }
         if (typeof value === "boolean" || typeof value === "string" || typeof value === "number") {
           await cols.settings.updateOne({ key }, { $set: { key, value: String(value) } }, { upsert: true });
         }
