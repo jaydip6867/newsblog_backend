@@ -1374,7 +1374,9 @@ app.get("/api/catalog", async (req, res) => {
       ? catalog.users.find((u) => u.id === uid && u.status === "active") ?? null
       : null;
     if (user) {
-      res.cookie(SESSION_COOKIE, createSessionToken(user.id), sessionCookieOptions());
+      if (req.query.passive !== "1") {
+        res.cookie(SESSION_COOKIE, createSessionToken(user.id), sessionCookieOptions());
+      }
     } else if (rawCookie) {
       res.clearCookie(SESSION_COOKIE, {
         path: "/",
