@@ -411,7 +411,7 @@ function markdownToBlocks(markdown) {
       .replace(/\|$/, "")
       .split("|")
       .map((cell) => cell.trim());
-  const isTableSep = (row) => /^\|[\s:-]+\|$/.test(row.trim()) && row.includes("-");
+  const isTableSep = (row) => /^\|[\s:|-]+\|$/.test(row.trim()) && row.includes("-");
 
   for (let idx = 0; idx < lines.length; idx++) {
     const rawLine = lines[idx];
