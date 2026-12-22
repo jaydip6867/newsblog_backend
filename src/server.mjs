@@ -370,7 +370,7 @@ function blocksToPlainText(blocks) {
     .map((block) => {
       if (block.type === "list" || block.type === "ul" || block.type === "ol") return (block.items || []).join(" ");
       if (block.type === "table") {
-        return [...(block.headers || []), ...(block.rows || []).flat()].join(" ");
+        return [...(block.head || block.headers || []), ...(block.rows || []).flat()].join(" ");
       }
       if (block.type === "code") return block.code || "";
       if (block.type === "image") return block.alt || block.caption || "";
@@ -405,7 +405,16 @@ function markdownToBlocks(markdown) {
     listItems = [];
   };
 
-  for (const rawLine of lines) {
+  const splitTableRow = (row) =>
+    row
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((cell) => cell.trim());
+  const isTableSep = (row) => /^\|[\s:-]+\|$/.test(row.trim()) && row.includes("-");
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const rawLine = lines[idx];
     const line = rawLine.replace(/\t/g, "  ").trimEnd();
     if (line.startsWith("```")) {
       flushParagraph();
@@ -429,6 +438,21 @@ function markdownToBlocks(markdown) {
     if (!trimmed) {
       flushParagraph();
       flushList();
+      continue;
+    }
+    if (trimmed.startsWith("|")) {
+      flushParagraph();
+      flushList();
+      const tableLines = [];
+      while (idx < lines.length && lines[idx].trim().startsWith("|")) {
+        tableLines.push(lines[idx].trim());
+        idx++;
+      }
+      idx--;
+      const dataRows = tableLines.filter((r) => !isTableSep(r));
+      const head = dataRows[0] ? splitTableRow(dataRows[0]) : [];
+      const rows = dataRows.slice(1).map(splitTableRow);
+      blocks.push({ type: "table", head, rows });
       continue;
     }
     const ulMatch = line.match(/^(\s*)[-*]\s+(.*)$/);
@@ -1744,9 +1768,9 @@ app.post("/api/admin/:resource", async (req, res) => {
       const rawTags = Array.isArray(body.tags)
         ? body.tags.map((t) => String(t ?? "").trim()).filter((t) => t.length >= 2)
         : [];
-      if (body.action === "submit" && rawTags.length === 0) {
+      if (rawTags.length === 0) {
         return res.status(400).json({
-          error: "Add at least one tag (keyword for search) before submitting for review.",
+          error: "Add at least one tag (keyword for search) — tags are required.",
         });
       }
       const content = markdownToBlocks(String(body.content ?? body.body ?? ""));
@@ -1952,9 +1976,9 @@ app.patch("/api/admin/:resource", async (req, res) => {
       const rawTags = Array.isArray(body.tags)
         ? body.tags.map((t) => String(t ?? "").trim()).filter((t) => t.length >= 2)
         : null;
-      if (action === "submit" && rawTags !== null && rawTags.length === 0) {
+      if (rawTags !== null && rawTags.length === 0) {
         return res.status(400).json({
-          error: "Add at least one tag (keyword for search) before submitting for review.",
+          error: "Add at least one tag (keyword for search) — tags are required.",
         });
       }
       const tagIds = rawTags && rawTags.length ? await ensureTags(rawTags) : null;
