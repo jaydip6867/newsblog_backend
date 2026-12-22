@@ -2066,10 +2066,18 @@ app.patch("/api/admin/:resource", async (req, res) => {
         return res.status(403).json({ error: "Admin access required for this action." });
       }
       if (action === "block") {
+        const target = await cols.users.findOne({ id: numericId }, { projection: { role: 1 } });
+        if (target?.role === "admin") {
+          return res.status(400).json({ error: "Admin accounts cannot be blocked or set inactive." });
+        }
         await cols.users.updateOne({ id: numericId }, { $set: { status: "blocked" } });
         return res.json({ message: "Writer blocked." });
       }
       if (action === "deactivate") {
+        const target = await cols.users.findOne({ id: numericId }, { projection: { role: 1 } });
+        if (target?.role === "admin") {
+          return res.status(400).json({ error: "Admin accounts cannot be set inactive." });
+        }
         await cols.users.updateOne({ id: numericId }, { $set: { status: "inactive" } });
         return res.json({ message: "Writer set to inactive." });
       }
