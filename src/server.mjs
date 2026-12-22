@@ -2086,8 +2086,7 @@ app.patch("/api/admin/:resource", async (req, res) => {
         return res.json({ message: "Writer set to active." });
       }
       if (action === "make-admin") {
-        await cols.users.updateOne({ id: numericId }, { $set: { role: "admin" } });
-        return res.json({ message: "Role updated to admin." });
+        return res.status(403).json({ error: "Promoting writers to admin is disabled." });
       }
       if (action === "delete") {
         const postRows = await cols.posts.find({ authorId: numericId }, { projection: { id: 1 } }).toArray();
