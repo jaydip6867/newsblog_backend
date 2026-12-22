@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import net from "node:net";
@@ -175,19 +175,8 @@ async function sendSmtpMail({ host, port, user, pass, from, to, subject, text, h
   }
 }
 
-async function sendPasswordResetEmail({ to, name, resetUrl }) {
+async function sendEmail({ to, subject, text, html }) {
   const from = process.env.EMAIL_FROM || "Meridian Press <no-reply@meridian.press>";
-  const subject = "Reset your Meridian Press password";
-  const text = `Hi ${name},\n\nWe received a request to reset your password. Use the link below within 30 minutes:\n\n${resetUrl}\n\nIf you did not request this, you can safely ignore this email.`;
-  const html = `<div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;color:#0f172a">
-    <h2 style="margin:0 0 12px">Reset your password</h2>
-    <p>Hi ${name},</p>
-    <p>We received a request to reset your Meridian Press password. Click the button below within <strong>30 minutes</strong>:</p>
-    <p style="margin:24px 0"><a href="${resetUrl}" style="background:#1d4ed8;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:600">Reset Password</a></p>
-    <p style="font-size:13px;color:#475569">Or copy this link: ${resetUrl}</p>
-    <p style="font-size:12px;color:#64748b">If you did not request this, you can safely ignore this email.</p>
-  </div>`;
-
   if (process.env.RESEND_API_KEY) {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
@@ -218,8 +207,62 @@ async function sendPasswordResetEmail({ to, name, resetUrl }) {
     return { sent: true, provider: "smtp" };
   }
 
-  console.warn("[password-reset] Email provider not configured (set RESEND_API_KEY or SMTP_* env vars).");
+  console.warn("[email] Email provider not configured (set RESEND_API_KEY or SMTP_* env vars).");
   return { sent: false, provider: "none" };
+}
+
+async function sendPasswordResetEmail({ to, name, resetUrl }) {
+  const subject = "Reset your Meridian Press password";
+  const text = `Hi ${name},\n\nWe received a request to reset your password. Use the link below within 30 minutes:\n\n${resetUrl}\n\nIf you did not request this, you can safely ignore this email.`;
+  const html = `<div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;color:#0f172a">
+    <h2 style="margin:0 0 12px">Reset your password</h2>
+    <p>Hi ${name},</p>
+    <p>We received a request to reset your Meridian Press password. Click the button below within <strong>30 minutes</strong>:</p>
+    <p style="margin:24px 0"><a href="${resetUrl}" style="background:#1d4ed8;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:600">Reset Password</a></p>
+    <p style="font-size:13px;color:#475569">Or copy this link: ${resetUrl}</p>
+    <p style="font-size:12px;color:#64748b">If you did not request this, you can safely ignore this email.</p>
+  </div>`;
+  return sendEmail({ to, subject, text, html });
+}
+
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_COOLDOWN_MS = 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+
+async function sendOtpEmail({ to, name, otp }) {
+  const subject = "Verify your Meridian Press email address";
+  const text = `Hi ${name},\n\nYour Meridian Press verification code is: ${otp}\n\nThis code expires in 10 minutes. If you did not create an account, you can ignore this email.`;
+  const html = `<div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;color:#0f172a">
+    <h2 style="margin:0 0 12px">Verify your email</h2>
+    <p>Hi ${name},</p>
+    <p>Enter this 6-digit verification code to activate your Meridian Press writer account:</p>
+    <p style="margin:24px 0;font-size:32px;font-weight:700;letter-spacing:0.2em;color:#1d4ed8">${otp}</p>
+    <p style="font-size:13px;color:#475569">This code expires in <strong>10 minutes</strong>.</p>
+    <p style="font-size:12px;color:#64748b">If you did not create an account, you can safely ignore this email.</p>
+  </div>`;
+  return sendEmail({ to, subject, text, html });
+}
+
+async function issueEmailOtp(user) {
+  const { emailOtps } = await getCollections();
+  await emailOtps.updateMany(
+    { userId: user.id, verifiedAt: null },
+    { $set: { expiresAt: new Date(0) } },
+  );
+  const otp = String(randomInt(100000, 1000000));
+  const now = new Date();
+  await emailOtps.insertOne({
+    userId: user.id,
+    email: user.email,
+    otpHash: hashToken(`${user.id}:${otp}`),
+    attempts: 0,
+    maxAttempts: OTP_MAX_ATTEMPTS,
+    expiresAt: new Date(now.getTime() + OTP_TTL_MS),
+    lastSentAt: now,
+    verifiedAt: null,
+    createdAt: now,
+  });
+  return sendOtpEmail({ to: user.email, name: user.name, otp });
 }
 
 function isOriginAllowed(origin) {
@@ -267,6 +310,7 @@ async function getCollections() {
     counters: db.collection("counters"),
     translations: db.collection("translations"),
     passwordResets: db.collection("password_resets"),
+    emailOtps: db.collection("email_otps"),
   };
 }
 
@@ -324,7 +368,7 @@ function blocksToPlainText(blocks) {
   if (!Array.isArray(blocks)) return "";
   return blocks
     .map((block) => {
-      if (block.type === "list") return (block.items || []).join(" ");
+      if (block.type === "list" || block.type === "ul" || block.type === "ol") return (block.items || []).join(" ");
       if (block.type === "table") {
         return [...(block.headers || []), ...(block.rows || []).flat()].join(" ");
       }
@@ -357,12 +401,12 @@ function markdownToBlocks(markdown) {
 
   const flushList = () => {
     if (!listItems.length) return;
-    blocks.push({ type: "list", ordered: listOrdered, items: listItems });
+    blocks.push({ type: listOrdered ? "ol" : "ul", items: listItems });
     listItems = [];
   };
 
   for (const rawLine of lines) {
-    const line = rawLine.trimEnd();
+    const line = rawLine.replace(/\t/g, "  ").trimEnd();
     if (line.startsWith("```")) {
       flushParagraph();
       flushList();
@@ -387,7 +431,23 @@ function markdownToBlocks(markdown) {
       flushList();
       continue;
     }
-    if (trimmed.startsWith("#### ")) {
+    const ulMatch = line.match(/^(\s*)[-*]\s+(.*)$/);
+    const olMatch = line.match(/^(\s*)\d+\.\s+(.*)$/);
+    const imageMatch = trimmed.match(/^!\[(.*?)\]\((.*?)(?:\s+"(.*?)")?\)$/);
+    if (trimmed === "[AD]") {
+      flushParagraph();
+      flushList();
+      blocks.push({ type: "ad" });
+    } else if (imageMatch) {
+      flushParagraph();
+      flushList();
+      blocks.push({
+        type: "image",
+        alt: imageMatch[1] || "",
+        src: imageMatch[2] || "",
+        caption: imageMatch[3] || "",
+      });
+    } else if (trimmed.startsWith("#### ")) {
       flushParagraph();
       flushList();
       blocks.push({ type: "h4", text: trimmed.slice(5).trim() });
@@ -408,16 +468,32 @@ function markdownToBlocks(markdown) {
       flushList();
       const [title, ...rest] = trimmed.slice(4).split("|");
       blocks.push({ type: "callout", title: (title || "Note").trim(), text: rest.join("|").trim() });
-    } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+    } else if (ulMatch) {
       flushParagraph();
-      if (listItems.length && listOrdered) flushList();
-      listOrdered = false;
-      listItems.push(trimmed.slice(2).trim());
-    } else if (/^\d+\.\s+/.test(trimmed)) {
+      const indent = ulMatch[1].length;
+      if (indent === 0) {
+        if (listItems.length && listOrdered) flushList();
+        listOrdered = false;
+        listItems.push(ulMatch[2].trim());
+      } else if (listItems.length) {
+        listItems.push(`${" ".repeat(indent)}- ${ulMatch[2].trim()}`);
+      } else {
+        listOrdered = false;
+        listItems.push(ulMatch[2].trim());
+      }
+    } else if (olMatch) {
       flushParagraph();
-      if (listItems.length && !listOrdered) flushList();
-      listOrdered = true;
-      listItems.push(trimmed.replace(/^\d+\.\s+/, "").trim());
+      const indent = olMatch[1].length;
+      if (indent === 0) {
+        if (listItems.length && !listOrdered) flushList();
+        listOrdered = true;
+        listItems.push(olMatch[2].trim());
+      } else if (listItems.length) {
+        listItems.push(`${" ".repeat(indent)}1. ${olMatch[2].trim()}`);
+      } else {
+        listOrdered = true;
+        listItems.push(olMatch[2].trim());
+      }
     } else {
       flushList();
       paragraph.push(trimmed);
@@ -440,6 +516,9 @@ const FALLBACK_AUTHOR = {
   website: null,
   twitter: null,
   linkedin: null,
+  instagram: null,
+  facebook: null,
+  emailVerified: true,
   postCount: 0,
   createdAt: new Date().toISOString(),
 };
@@ -796,6 +875,9 @@ async function loadCatalog() {
     website: row.website ?? null,
     twitter: row.twitter ?? null,
     linkedin: row.linkedin ?? null,
+    instagram: row.instagram ?? null,
+    facebook: row.facebook ?? null,
+    emailVerified: row.emailVerified !== false,
     postCount: postRows.filter((post) => post.authorId === row.id).length,
     createdAt: toIso(row.createdAt),
   }));
@@ -1205,6 +1287,8 @@ function toPublicAuthor(author) {
     website: author.website ?? null,
     twitter: author.twitter ?? null,
     linkedin: author.linkedin ?? null,
+    instagram: author.instagram ?? null,
+    facebook: author.facebook ?? null,
     postCount: author.postCount ?? 0,
     title: author.role === "admin" ? "Editor-in-chief" : "Contributing writer",
   };
@@ -1351,25 +1435,127 @@ app.post("/api/auth/:action", authRateLimit, async (req, res) => {
     }
 
     const id = await getNextSequence("users");
-    await users.insertOne({
+    const cleanOptionalUrl = (v) => {
+      const s = String(v ?? "").trim().slice(0, 300);
+      if (!s) return null;
+      return /^https?:\/\//i.test(s) ? s : `https://${s}`;
+    };
+    const bio = String(body.bio ?? "").trim().slice(0, 1000) || "New contributor to Meridian Press.";
+    const newUser = {
       id,
       username,
       email,
       name,
       role: "writer",
       status: "active",
-      bio: "New contributor to Meridian Press.",
+      emailVerified: false,
+      bio,
       avatar: avatarUrl,
-      website: null,
-      twitter: null,
-      linkedin: null,
+      website: cleanOptionalUrl(body.website),
+      twitter: cleanOptionalUrl(body.twitter),
+      linkedin: cleanOptionalUrl(body.linkedin),
+      instagram: cleanOptionalUrl(body.instagram),
+      facebook: cleanOptionalUrl(body.facebook),
       passwordHash: hashPassword(password),
       createdAt: new Date(),
+    };
+    await users.insertOne(newUser);
+    const mailResult = await issueEmailOtp(newUser).catch((err) => {
+      console.error("[otp] Failed to send verification email:", err.message);
+      return { sent: false };
     });
     res.cookie(SESSION_COOKIE, createSessionToken(id), sessionCookieOptions());
     return res.json({
       ok: true,
-      message: "Account created. Check your inbox — we sent a verification link.",
+      requiresVerification: true,
+      email,
+      emailSent: Boolean(mailResult?.sent),
+      message: mailResult?.sent
+        ? "Account created! We sent a 6-digit verification code to your email."
+        : "Account created! Please verify your email address to unlock your dashboard.",
+    });
+  }
+
+  if (action === "verify-otp") {
+    const email = String(body.email ?? "").trim().toLowerCase();
+    const otp = String(body.otp ?? "").trim();
+    if (!EMAIL_RE.test(email) || !/^\d{6}$/.test(otp)) {
+      return res.status(400).json({ error: "Enter a valid 6-digit verification code." });
+    }
+    const { users, emailOtps } = await getCollections();
+    const user = await users.findOne({ email }, { projection: { id: 1, emailVerified: 1 } });
+    if (!user) return res.status(404).json({ error: "Account not found." });
+    if (user.emailVerified !== false) {
+      return res.json({ ok: true, message: "Your email is already verified." });
+    }
+    const record = await emailOtps.findOne(
+      { userId: user.id, verifiedAt: null },
+      { sort: { createdAt: -1 } },
+    );
+    if (!record || new Date(record.expiresAt).getTime() < Date.now()) {
+      return res.status(400).json({ error: "Verification code expired. Please request a new code." });
+    }
+    if ((record.attempts ?? 0) >= (record.maxAttempts ?? OTP_MAX_ATTEMPTS)) {
+      return res.status(429).json({ error: "Too many incorrect attempts. Please resend a new verification code." });
+    }
+    const expectedHash = hashToken(`${user.id}:${otp}`);
+    if (expectedHash !== record.otpHash) {
+      const nextAttempts = (record.attempts ?? 0) + 1;
+      await emailOtps.updateOne({ _id: record._id }, { $set: { attempts: nextAttempts } });
+      const remaining = Math.max(0, (record.maxAttempts ?? OTP_MAX_ATTEMPTS) - nextAttempts);
+      return res.status(400).json({
+        error: remaining > 0
+          ? `Incorrect code. ${remaining} attempt(s) remaining.`
+          : "Too many incorrect attempts. Please resend a new verification code.",
+      });
+    }
+    await Promise.all([
+      emailOtps.updateOne({ _id: record._id }, { $set: { verifiedAt: new Date() } }),
+      users.updateOne({ id: user.id }, { $set: { emailVerified: true } }),
+    ]);
+    res.cookie(SESSION_COOKIE, createSessionToken(user.id), sessionCookieOptions());
+    return res.json({ ok: true, message: "Email verified! Welcome to your writer dashboard." });
+  }
+
+  if (action === "resend-otp") {
+    const email = String(body.email ?? "").trim().toLowerCase();
+    if (!EMAIL_RE.test(email)) {
+      return res.status(400).json({ error: "Please enter a valid email address." });
+    }
+    const { users, emailOtps } = await getCollections();
+    const user = await users.findOne(
+      { email, status: "active" },
+      { projection: { id: 1, name: 1, email: 1, emailVerified: 1 } },
+    );
+    if (!user || user.emailVerified !== false) {
+      return res.json({ ok: true, cooldownSeconds: 60, message: "If your email requires verification, a new code has been sent." });
+    }
+    const latest = await emailOtps.findOne(
+      { userId: user.id, verifiedAt: null },
+      { sort: { createdAt: -1 } },
+    );
+    if (latest?.lastSentAt) {
+      const elapsed = Date.now() - new Date(latest.lastSentAt).getTime();
+      if (elapsed < OTP_COOLDOWN_MS) {
+        const retryAfter = Math.ceil((OTP_COOLDOWN_MS - elapsed) / 1000);
+        res.setHeader("Retry-After", String(retryAfter));
+        return res.status(429).json({
+          error: `Please wait ${retryAfter}s before requesting a new code.`,
+          retryAfter,
+        });
+      }
+    }
+    const mailResult = await issueEmailOtp(user).catch((err) => {
+      console.error("[otp] Failed to resend verification email:", err.message);
+      return { sent: false };
+    });
+    return res.json({
+      ok: true,
+      emailSent: Boolean(mailResult?.sent),
+      cooldownSeconds: 60,
+      message: mailResult?.sent
+        ? "A new 6-digit verification code has been sent to your email."
+        : "A new verification code was generated. Configure RESEND_API_KEY or SMTP_* to deliver emails.",
     });
   }
 
@@ -1541,6 +1727,9 @@ app.post("/api/admin/:resource", async (req, res) => {
   const sessionUser = await getSessionUser(req);
   if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const isAdmin = sessionUser.role === "admin";
+  if (!isAdmin && sessionUser.emailVerified === false) {
+    return res.status(403).json({ error: "Please verify your email address first." });
+  }
   const { resource } = req.params;
   if (!isAdmin && !["posts", "media"].includes(resource)) {
     return res.status(403).json({ error: "Admin access required." });
@@ -1552,6 +1741,14 @@ app.post("/api/admin/:resource", async (req, res) => {
     if (resource === "posts") {
       const title = String(body.title ?? "").trim();
       if (!title) return res.status(400).json({ error: "A title is required." });
+      const rawTags = Array.isArray(body.tags)
+        ? body.tags.map((t) => String(t ?? "").trim()).filter((t) => t.length >= 2)
+        : [];
+      if (body.action === "submit" && rawTags.length === 0) {
+        return res.status(400).json({
+          error: "Add at least one tag (keyword for search) before submitting for review.",
+        });
+      }
       const content = markdownToBlocks(String(body.content ?? body.body ?? ""));
       const excerpt = String(body.excerpt ?? "").trim() || content.find((b) => b.type === "p")?.text.slice(0, 180) || "";
       const authorId = isAdmin ? (Number(body.authorId) || sessionUser.id) : sessionUser.id;
@@ -1581,6 +1778,12 @@ app.post("/api/admin/:resource", async (req, res) => {
         createdAt: now,
         updatedAt: now,
       });
+      if (rawTags.length) {
+        const tagIds = await ensureTags(rawTags);
+        if (tagIds.length) {
+          await cols.postTags.insertMany(tagIds.map((tagId) => ({ postId: id, tagId })));
+        }
+      }
       return res.status(201).json({
         post: { id, slug },
         message: body.action === "submit" ? "Submitted for review." : "Draft created.",
@@ -1746,7 +1949,15 @@ app.patch("/api/admin/:resource", async (req, res) => {
       const content = contentInput !== null ? markdownToBlocks(contentInput) : current.content;
       const title = String(body.title ?? current.title).trim() || current.title;
       const slug = body.slug !== undefined ? await uniqueSlug("posts", String(body.slug), numericId) : current.slug;
-      const tagIds = Array.isArray(body.tags) && body.tags.length ? await ensureTags(body.tags.map(String)) : null;
+      const rawTags = Array.isArray(body.tags)
+        ? body.tags.map((t) => String(t ?? "").trim()).filter((t) => t.length >= 2)
+        : null;
+      if (action === "submit" && rawTags !== null && rawTags.length === 0) {
+        return res.status(400).json({
+          error: "Add at least one tag (keyword for search) before submitting for review.",
+        });
+      }
+      const tagIds = rawTags && rawTags.length ? await ensureTags(rawTags) : null;
 
       await cols.posts.updateOne(
         { id: numericId },
@@ -1815,9 +2026,11 @@ app.patch("/api/admin/:resource", async (req, res) => {
       const updates = {};
       if (body.name !== undefined) updates.name = String(body.name);
       if (body.bio !== undefined) updates.bio = String(body.bio);
-      if (body.website !== undefined) updates.website = String(body.website);
-      if (body.twitter !== undefined) updates.twitter = String(body.twitter);
-      if (body.linkedin !== undefined) updates.linkedin = String(body.linkedin);
+      if (body.website !== undefined) updates.website = String(body.website).trim() || null;
+      if (body.twitter !== undefined) updates.twitter = String(body.twitter).trim() || null;
+      if (body.linkedin !== undefined) updates.linkedin = String(body.linkedin).trim() || null;
+      if (body.instagram !== undefined) updates.instagram = String(body.instagram).trim() || null;
+      if (body.facebook !== undefined) updates.facebook = String(body.facebook).trim() || null;
       if (body.avatar !== undefined) updates.avatar = String(body.avatar);
       const avatarDataUrl = String(body.avatarDataUrl ?? "").trim();
       if (avatarDataUrl.startsWith("data:image/")) {
