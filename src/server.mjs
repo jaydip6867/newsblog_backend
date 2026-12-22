@@ -1,6 +1,8 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import net from "node:net";
+import tls from "node:tls";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
@@ -26,7 +28,9 @@ const ALLOWED_ORIGINS = CLIENT_URL.split(",")
   .map((value) => value.trim().replace(/\/+$/, ""))
   .filter(Boolean);
 const SESSION_COOKIE = "meridian_session";
+const CSRF_COOKIE = "meridian_csrf";
 const MAX_AGE = 60 * 60 * 24 * 7;
+const RESET_TTL_MS = 30 * 60 * 1000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function sessionCookieOptions() {
@@ -37,6 +41,185 @@ function sessionCookieOptions() {
     path: "/",
     maxAge: MAX_AGE * 1000,
   };
+}
+
+function csrfCookieOptions() {
+  return {
+    httpOnly: false,
+    sameSite: IS_PROD ? "none" : "lax",
+    secure: IS_PROD,
+    path: "/",
+    maxAge: MAX_AGE * 1000,
+  };
+}
+
+function generateToken() {
+  return randomBytes(32).toString("hex");
+}
+
+function hashToken(token) {
+  return createHash("sha256").update(String(token)).digest("hex");
+}
+
+function createRateLimiter({ windowMs, max, message }) {
+  const buckets = new Map();
+  return (req, res, next) => {
+    const key = `${req.ip || req.socket?.remoteAddress || "unknown"}:${req.path}`;
+    const now = Date.now();
+    const entry = buckets.get(key);
+    if (!entry || entry.resetAt <= now) {
+      buckets.set(key, { count: 1, resetAt: now + windowMs });
+      if (buckets.size > 5000) {
+        for (const [k, v] of buckets) {
+          if (v.resetAt <= now) buckets.delete(k);
+        }
+      }
+      return next();
+    }
+    entry.count += 1;
+    if (entry.count > max) {
+      const retrySec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader("Retry-After", String(retrySec));
+      return res.status(429).json({ error: message });
+    }
+    return next();
+  };
+}
+
+function getAppBaseUrl(req) {
+  const configured =
+    (process.env.SITE_URL || "").trim().replace(/\/+$/, "") ||
+    ALLOWED_ORIGINS.find((o) => o.startsWith("https://") && !o.includes("*")) ||
+    ALLOWED_ORIGINS.find((o) => !o.includes("*"));
+  if (configured) return configured;
+  if (req) return `${req.protocol}://${req.get("host")}`;
+  return "http://localhost:5173";
+}
+
+async function sendSmtpMail({ host, port, user, pass, from, to, subject, text, html }) {
+  const useTls = port === 465;
+  const socket = useTls
+    ? tls.connect({ host, port, servername: host })
+    : net.connect({ host, port });
+
+  await new Promise((resolve, reject) => {
+    socket.once(useTls ? "secureConnect" : "connect", resolve);
+    socket.once("error", reject);
+  });
+
+  let buffer = "";
+  const waitLine = () =>
+    new Promise((resolve, reject) => {
+      const onData = (chunk) => {
+        buffer += chunk.toString("utf8");
+        const lines = buffer.split(/\r?\n/);
+        for (let i = 0; i < lines.length - 1; i++) {
+          if (/^\d{3} /.test(lines[i])) {
+            socket.off("data", onData);
+            socket.off("error", reject);
+            const code = Number(lines[i].slice(0, 3));
+            const resp = lines.slice(0, i + 1).join("\n");
+            buffer = lines.slice(i + 1).join("\n");
+            return resolve({ code, resp });
+          }
+        }
+      };
+      socket.on("data", onData);
+      socket.once("error", reject);
+    });
+
+  const cmd = async (line, expected) => {
+    socket.write(`${line}\r\n`);
+    const res = await waitLine();
+    if (expected && !expected.includes(res.code)) {
+      throw new Error(`SMTP error (${res.code}): ${res.resp}`);
+    }
+    return res;
+  };
+
+  try {
+    await waitLine();
+    await cmd(`EHLO meridian.press`, [250]);
+    if (user && pass) {
+      await cmd("AUTH LOGIN", [334]);
+      await cmd(Buffer.from(user).toString("base64"), [334]);
+      await cmd(Buffer.from(pass).toString("base64"), [235]);
+    }
+    const cleanFrom = from.match(/<([^>]+)>/)?.[1] || from;
+    await cmd(`MAIL FROM:<${cleanFrom}>`, [250]);
+    await cmd(`RCPT TO:<${to}>`, [250, 251]);
+    await cmd("DATA", [354]);
+    const boundary = `meridian-${randomBytes(8).toString("hex")}`;
+    const body = [
+      `From: ${from}`,
+      `To: ${to}`,
+      `Subject: ${subject}`,
+      "MIME-Version: 1.0",
+      `Content-Type: multipart/alternative; boundary="${boundary}"`,
+      "",
+      `--${boundary}`,
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      text,
+      `--${boundary}`,
+      "Content-Type: text/html; charset=utf-8",
+      "",
+      html,
+      `--${boundary}--`,
+      ".",
+    ].join("\r\n");
+    await cmd(body, [250]);
+    await cmd("QUIT", [221]);
+  } finally {
+    socket.destroy();
+  }
+}
+
+async function sendPasswordResetEmail({ to, name, resetUrl }) {
+  const from = process.env.EMAIL_FROM || "Meridian Press <no-reply@meridian.press>";
+  const subject = "Reset your Meridian Press password";
+  const text = `Hi ${name},\n\nWe received a request to reset your password. Use the link below within 30 minutes:\n\n${resetUrl}\n\nIf you did not request this, you can safely ignore this email.`;
+  const html = `<div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;color:#0f172a">
+    <h2 style="margin:0 0 12px">Reset your password</h2>
+    <p>Hi ${name},</p>
+    <p>We received a request to reset your Meridian Press password. Click the button below within <strong>30 minutes</strong>:</p>
+    <p style="margin:24px 0"><a href="${resetUrl}" style="background:#1d4ed8;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:600">Reset Password</a></p>
+    <p style="font-size:13px;color:#475569">Or copy this link: ${resetUrl}</p>
+    <p style="font-size:12px;color:#64748b">If you did not request this, you can safely ignore this email.</p>
+  </div>`;
+
+  if (process.env.RESEND_API_KEY) {
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ from, to: [to], subject, text, html }),
+    });
+    if (!res.ok) {
+      throw new Error(`Resend API error: ${res.status} ${await res.text()}`);
+    }
+    return { sent: true, provider: "resend" };
+  }
+
+  if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
+    await sendSmtpMail({
+      host: process.env.SMTP_HOST,
+      port: Number(process.env.SMTP_PORT || 465),
+      user: process.env.SMTP_USER,
+      pass: process.env.SMTP_PASS,
+      from,
+      to,
+      subject,
+      text,
+      html,
+    });
+    return { sent: true, provider: "smtp" };
+  }
+
+  console.warn("[password-reset] Email provider not configured (set RESEND_API_KEY or SMTP_* env vars).");
+  return { sent: false, provider: "none" };
 }
 
 function isOriginAllowed(origin) {
@@ -83,6 +266,7 @@ async function getCollections() {
     pages: db.collection("pages"),
     counters: db.collection("counters"),
     translations: db.collection("translations"),
+    passwordResets: db.collection("password_resets"),
   };
 }
 
@@ -463,6 +647,72 @@ async function ensureSeeded() {
       ]);
       await cols.counters.updateOne({ _id: "posts" }, { $max: { seq: 5 } }, { upsert: true });
     }
+
+    const requiredPages = [
+      {
+        slug: "privacy-policy",
+        title: "Privacy Policy",
+        description: "How Meridian Press collects, uses and protects your personal information when you read, subscribe or contribute.",
+        content: [
+          { type: "h2", text: "Information We Collect" },
+          { type: "p", text: "When you browse Meridian Press, we do not require you to create an account. We only collect personal information you voluntarily provide—such as your email address when subscribing to The Sunday note, your name and email when submitting a comment or contact message, or account details when registering as a writer." },
+          { type: "h2", text: "Cookies and Essential Storage" },
+          { type: "p", text: "We use essential HTTP-only session cookies to keep signed-in writers and editors authenticated, a CSRF security cookie to protect form submissions, and browser localStorage to remember your preferred display language." },
+          { type: "h2", text: "Data Retention and Your Rights" },
+          { type: "p", text: "We retain personal information only for as long as needed to provide the services you requested or satisfy legal obligations. You may request access, correction or deletion of your personal data by emailing hello@meridian.press." },
+        ],
+      },
+      {
+        slug: "terms",
+        title: "Terms of Service",
+        description: "The terms and editorial rules that govern reading, commenting and publishing on Meridian Press.",
+        content: [
+          { type: "h2", text: "Acceptance of Terms" },
+          { type: "p", text: "By accessing or using Meridian Press, you agree to these Terms of Service and all applicable laws." },
+          { type: "h2", text: "Editorial Content and Submissions" },
+          { type: "p", text: "Articles, essays and site design are protected by copyright. Contributors confirm their submissions are original and free of infringement, and all drafts undergo editorial review before publication." },
+          { type: "h2", text: "Limitation of Liability" },
+          { type: "p", text: "Meridian Press is provided as-is without warranties of any kind. We are not liable for indirect or consequential damages arising from use of the site." },
+        ],
+      },
+      {
+        slug: "disclaimer",
+        title: "Disclaimer",
+        description: "Important information about editorial opinions, accuracy, external links and advertising disclosures.",
+        content: [
+          { type: "h2", text: "General Information Only" },
+          { type: "p", text: "Content published on Meridian Press is for informational and educational purposes only and should not be relied upon as legal, financial, medical or professional advice." },
+          { type: "h2", text: "Accuracy and External Links" },
+          { type: "p", text: "If you spot a factual error, please email hello@meridian.press. We are not responsible for the content or privacy practices of external websites linked from our articles." },
+        ],
+      },
+      {
+        slug: "about",
+        title: "About Meridian Press",
+        description: "An independent publication dedicated to clear, practical writing about technology, business, lifestyle and personal ideas.",
+        content: [
+          { type: "h2", text: "Our Editorial Mission" },
+          { type: "p", text: "Meridian Press publishes thoughtful, readable articles for curious people who prefer depth over noise." },
+          { type: "h2", text: "Write With Us" },
+          { type: "p", text: "Create a writer account to draft and submit original articles for editorial review." },
+        ],
+      },
+      {
+        slug: "contact",
+        title: "Get in touch",
+        description: "Send pitches, corrections, advertising enquiries or general feedback directly to the editorial desk.",
+        content: [
+          { type: "h2", text: "Editorial Desk" },
+          { type: "p", text: "Use the contact form to reach our editors. We aim to respond within two working days." },
+        ],
+      },
+    ];
+    for (const page of requiredPages) {
+      const exists = await cols.pages.findOne({ slug: page.slug }, { projection: { _id: 1 } });
+      if (!exists) {
+        await cols.pages.insertOne({ ...page, updatedAt: new Date() });
+      }
+    }
   })().catch((err) => {
     seedPromise = null;
     throw err;
@@ -589,6 +839,7 @@ async function loadCatalog() {
     posts: postItems,
     media: mediaRows.map((row) => ({
       id: row.id,
+      ownerId: row.ownerId ?? null,
       url: row.url,
       alt: row.alt ?? "",
       caption: row.caption ?? null,
@@ -665,7 +916,19 @@ async function ensureTags(names) {
 }
 
 const app = express();
+app.disable("x-powered-by");
 app.set("trust proxy", 1);
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+  if (IS_PROD) {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+  next();
+});
 app.use(
   cors({
     origin(origin, callback) {
@@ -673,11 +936,64 @@ app.use(
       return callback(null, false);
     },
     credentials: true,
+    allowedHeaders: ["Content-Type", "X-CSRF-Token"],
   }),
 );
 app.use(express.json({ limit: "15mb" }));
 app.use(cookieParser());
-app.use("/uploads", express.static(path.join(BACKEND_DIR, "uploads")));
+
+// Issue CSRF token cookie for double-submit protection
+app.use((req, res, next) => {
+  let token = req.cookies?.[CSRF_COOKIE];
+  if (!token || typeof token !== "string" || token.length < 32) {
+    token = generateToken();
+    res.cookie(CSRF_COOKIE, token, csrfCookieOptions());
+  }
+  req.csrfToken = token;
+  next();
+});
+
+// CSRF enforcement on state-changing API routes (except stateless /api/translate)
+app.use("/api", (req, res, next) => {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
+  if (req.path === "/translate") return next();
+
+  const origin = req.get("origin");
+  if (origin && !isOriginAllowed(origin)) {
+    return res.status(403).json({ error: "Cross-origin request blocked." });
+  }
+
+  const cookieToken = String(req.cookies?.[CSRF_COOKIE] ?? "");
+  const headerToken = String(req.get("x-csrf-token") ?? "");
+  const a = Buffer.from(cookieToken);
+  const b = Buffer.from(headerToken);
+  if (!cookieToken || !headerToken || a.length !== b.length || !timingSafeEqual(a, b)) {
+    return res.status(403).json({ error: "Invalid or missing CSRF token. Refresh the page and try again." });
+  }
+  return next();
+});
+
+app.get("/api/csrf", (req, res) => {
+  res.json({ csrfToken: req.csrfToken });
+});
+
+const authRateLimit = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  message: "Too many authentication attempts. Please wait a few minutes and try again.",
+});
+const publicFormRateLimit = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  max: 12,
+  message: "Too many submissions. Please wait a few minutes before trying again.",
+});
+const translateRateLimit = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 90,
+  message: "Translation rate limit reached. Please wait a moment.",
+});
+
+app.use("/uploads", express.static(path.join(BACKEND_DIR, "uploads"), { maxAge: "7d" }));
 
 const translationMemoryCache = new Map();
 
@@ -771,7 +1087,7 @@ async function translateBatch(texts, target) {
   return Promise.all(texts.map((t) => translateSingle(t, target).catch(() => t)));
 }
 
-app.post("/api/translate", async (req, res) => {
+app.post("/api/translate", translateRateLimit, async (req, res) => {
   try {
     const target = String(req.body?.target ?? "").trim();
     if (target !== "hi" && target !== "gu") {
@@ -871,45 +1187,65 @@ app.post("/api/translate", async (req, res) => {
 
 app.get("/api/health", async (_req, res) => {
   try {
-    const catalog = await loadCatalog();
-    res.json({
-      status: "ok",
-      database: "connected",
-      posts: catalog.posts.length,
-      categories: catalog.categories.length,
-      writers: catalog.users.filter((u) => u.role === "writer").length,
-      pages: catalog.pages.length,
-    });
+    const { db } = await getCollections();
+    await db.command({ ping: 1 });
+    res.json({ status: "ok", database: "connected" });
   } catch (error) {
     res.status(500).json({ status: "error", message: error.message });
   }
 });
 
-async function getSessionUser(req) {
-  const uid = verifySessionToken(req.cookies?.[SESSION_COOKIE]);
-  if (!uid) return null;
-  const { users } = await getCollections();
-  const row = await users.findOne(
-    { id: uid, status: "active" },
-    { projection: { _id: 0, passwordHash: 0 } },
-  );
-  return row ?? null;
+function toPublicAuthor(author) {
+  return {
+    id: author.id,
+    username: author.username,
+    name: author.name,
+    avatar: author.avatar ?? null,
+    bio: author.bio ?? null,
+    website: author.website ?? null,
+    twitter: author.twitter ?? null,
+    linkedin: author.linkedin ?? null,
+    postCount: author.postCount ?? 0,
+    title: author.role === "admin" ? "Editor-in-chief" : "Contributing writer",
+  };
 }
 
 function sanitizeCatalogForUser(catalog, user) {
   if (user?.role === "admin") return catalog;
-  const safeUsers = catalog.users.map(({ email: _email, ...rest }) => ({
-    ...rest,
-    email: user && rest.id === user.id ? _email : "",
-  }));
-  const safePosts = user
+  const safePostsRaw = user
     ? catalog.posts.filter((p) => p.status === "published" || p.author.id === user.id)
     : catalog.posts.filter((p) => p.status === "published");
+
+  const publishedAuthorIds = new Set(
+    catalog.posts.filter((p) => p.status === "published").map((p) => p.author.id),
+  );
+  const safeUsers = catalog.users
+    .filter((u) => publishedAuthorIds.has(u.id) || (user && u.id === user.id))
+    .map((u) => {
+      if (user && u.id === user.id) return u;
+      return toPublicAuthor(u);
+    });
+
+  const safePosts = safePostsRaw.map((p) => ({
+    ...p,
+    author: user && p.author.id === user.id ? p.author : toPublicAuthor(p.author),
+  }));
+
+  const safeMedia = user ? catalog.media.filter((m) => m.ownerId === user.id) : [];
+
+  const safeSettings = Object.fromEntries(
+    Object.entries(catalog.settings).filter(
+      ([key]) => key.startsWith("ad_") || key.startsWith("site_"),
+    ),
+  );
+
   return {
     ...catalog,
     users: safeUsers,
     posts: safePosts,
+    media: safeMedia,
     messages: [],
+    settings: safeSettings,
   };
 }
 
@@ -926,7 +1262,18 @@ app.get("/api/catalog", async (req, res) => {
   }
 });
 
-app.post("/api/auth/:action", async (req, res) => {
+async function getSessionUser(req) {
+  const uid = verifySessionToken(req.cookies?.[SESSION_COOKIE]);
+  if (!uid) return null;
+  const { users } = await getCollections();
+  const row = await users.findOne(
+    { id: uid, status: "active" },
+    { projection: { _id: 0, passwordHash: 0 } },
+  );
+  return row ?? null;
+}
+
+app.post("/api/auth/:action", authRateLimit, async (req, res) => {
   const { action } = req.params;
   const body = req.body || {};
 
@@ -1026,10 +1373,79 @@ app.post("/api/auth/:action", async (req, res) => {
     });
   }
 
+  if (action === "forgot-password") {
+    const email = String(body.email ?? "").trim().toLowerCase();
+    const genericMsg = "If an active account matches that email, we sent a password reset link.";
+    if (!EMAIL_RE.test(email)) {
+      return res.status(400).json({ error: "Please enter a valid email address." });
+    }
+    try {
+      const { users, passwordResets } = await getCollections();
+      const user = await users.findOne(
+        { email, status: "active" },
+        { projection: { id: 1, name: 1, email: 1 } },
+      );
+      if (user) {
+        await passwordResets.updateMany(
+          { userId: user.id, usedAt: null },
+          { $set: { usedAt: new Date() } },
+        );
+        const rawToken = generateToken();
+        const tokenHash = hashToken(rawToken);
+        await passwordResets.insertOne({
+          userId: user.id,
+          tokenHash,
+          expiresAt: new Date(Date.now() + RESET_TTL_MS),
+          usedAt: null,
+          createdAt: new Date(),
+        });
+        const baseUrl = getAppBaseUrl(req);
+        const resetUrl = `${baseUrl}/reset-password?token=${encodeURIComponent(rawToken)}`;
+        await sendPasswordResetEmail({ to: user.email, name: user.name, resetUrl }).catch((err) => {
+          console.error("[password-reset] Failed to send email:", err.message);
+        });
+      }
+      return res.json({ message: genericMsg });
+    } catch (error) {
+      console.error("[forgot-password]", error.message);
+      return res.status(500).json({ error: "Could not process reset request. Please try again." });
+    }
+  }
+
+  if (action === "reset-password") {
+    const rawToken = String(body.token ?? "").trim();
+    const password = String(body.password ?? "");
+    if (!rawToken || rawToken.length < 32) {
+      return res.status(400).json({ error: "Invalid or expired reset link." });
+    }
+    if (password.length < 8) {
+      return res.status(400).json({ error: "Use at least 8 characters for your new password." });
+    }
+    try {
+      const { users, passwordResets } = await getCollections();
+      const tokenHash = hashToken(rawToken);
+      const record = await passwordResets.findOne({ tokenHash });
+      if (!record || record.usedAt || new Date(record.expiresAt).getTime() < Date.now()) {
+        return res.status(400).json({ error: "This reset link is invalid or has expired. Please request a new one." });
+      }
+      await users.updateOne(
+        { id: record.userId },
+        { $set: { passwordHash: hashPassword(password) } },
+      );
+      await passwordResets.updateMany(
+        { userId: record.userId, usedAt: null },
+        { $set: { usedAt: new Date() } },
+      );
+      return res.json({ message: "Your password has been updated. You can now sign in." });
+    } catch (error) {
+      return res.status(500).json({ error: "Could not reset password. Please try again." });
+    }
+  }
+
   return res.status(404).json({ error: "Unknown action." });
 });
 
-app.post("/api/public/:action", async (req, res) => {
+app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
   const { action } = req.params;
   const body = req.body || {};
   const cols = await getCollections();
@@ -1108,7 +1524,10 @@ app.get("/api/admin/:resource", async (req, res) => {
     if (resource === "users") return res.json(await cols.users.find({}, { projection: { _id: 0, passwordHash: 0 } }).toArray());
     if (resource === "categories") return res.json(await cols.categories.find({}, { projection: { _id: 0 } }).toArray());
     if (resource === "tags") return res.json(await cols.tags.find({}, { projection: { _id: 0 } }).toArray());
-    if (resource === "media") return res.json(await cols.media.find({}, { projection: { _id: 0 } }).toArray());
+    if (resource === "media") {
+      const filter = isAdmin ? {} : { ownerId: sessionUser.id };
+      return res.json(await cols.media.find(filter, { projection: { _id: 0 } }).toArray());
+    }
     if (resource === "messages") return res.json(await cols.messages.find({}, { projection: { _id: 0 } }).toArray());
     if (resource === "pages") return res.json(await cols.pages.find({}, { projection: { _id: 0 } }).toArray());
     if (resource === "settings") return res.json(await cols.settings.find({}, { projection: { _id: 0 } }).toArray());
@@ -1251,6 +1670,7 @@ app.post("/api/admin/:resource", async (req, res) => {
       const id = await getNextSequence("media");
       await cols.media.insertOne({
         id,
+        ownerId: sessionUser.id,
         url,
         alt: String(body.alt ?? "").trim(),
         caption: String(body.caption ?? "").trim() || null,
@@ -1259,7 +1679,7 @@ app.post("/api/admin/:resource", async (req, res) => {
         format: dataUrl ? "webp" : String(body.format ?? "webp").toLowerCase(),
         createdAt: new Date(),
       });
-      return res.status(201).json({ media: { id, url } });
+      return res.status(201).json({ media: { id, ownerId: sessionUser.id, url } });
     }
 
     return res.status(404).json({ error: "Unknown resource." });
@@ -1273,7 +1693,7 @@ app.patch("/api/admin/:resource", async (req, res) => {
   if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const isAdmin = sessionUser.role === "admin";
   const { resource } = req.params;
-  if (!isAdmin && !["posts", "users"].includes(resource)) {
+  if (!isAdmin && !["posts", "users", "media"].includes(resource)) {
     return res.status(403).json({ error: "Admin access required." });
   }
   const cols = await getCollections();
@@ -1458,6 +1878,11 @@ app.patch("/api/admin/:resource", async (req, res) => {
 
     if (resource === "media") {
       if (!Number.isFinite(numericId)) return res.status(400).json({ error: "A valid media id is required." });
+      const current = await cols.media.findOne({ id: numericId });
+      if (!current) return res.status(404).json({ error: "Media not found." });
+      if (!isAdmin && current.ownerId !== sessionUser.id) {
+        return res.status(403).json({ error: "You can only manage your own uploads." });
+      }
       if (String(body.action ?? "") === "delete") {
         await cols.media.deleteOne({ id: numericId });
         return res.json({ message: "Media deleted." });
@@ -1510,7 +1935,7 @@ app.delete("/api/admin/:resource", async (req, res) => {
   if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const isAdmin = sessionUser.role === "admin";
   const { resource } = req.params;
-  if (!isAdmin && resource !== "posts") {
+  if (!isAdmin && !["posts", "media"].includes(resource)) {
     return res.status(403).json({ error: "Admin access required." });
   }
   const cols = await getCollections();
@@ -1543,6 +1968,11 @@ app.delete("/api/admin/:resource", async (req, res) => {
       return res.json({ message: "Tag deleted." });
     }
     if (resource === "media") {
+      const current = await cols.media.findOne({ id: numeric }, { projection: { ownerId: 1 } });
+      if (!current) return res.status(404).json({ error: "Media not found." });
+      if (!isAdmin && current.ownerId !== sessionUser.id) {
+        return res.status(403).json({ error: "You can only delete your own uploads." });
+      }
       await cols.media.deleteOne({ id: numeric });
       return res.json({ message: "Media deleted." });
     }
