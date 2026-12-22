@@ -681,15 +681,65 @@ app.use("/uploads", express.static(path.join(BACKEND_DIR, "uploads")));
 
 const translationMemoryCache = new Map();
 
+const TRANSLATE_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+  Accept: "application/json, text/plain, */*",
+};
+
+function hasTargetScript(text, target) {
+  if (target === "hi") return /[\u0900-\u097F]/.test(text);
+  if (target === "gu") return /[\u0A80-\u0AFF]/.test(text);
+  return true;
+}
+
+function isUsefulTranslation(source, translated, target) {
+  const s = String(source ?? "").trim();
+  const t = String(translated ?? "").trim();
+  if (!t) return false;
+  if (t.toLowerCase() === s.toLowerCase()) return false;
+  // Reject clearly broken delimiter leaks
+  if (t.includes("[[999]]")) return false;
+  // Prefer responses containing target script for longer alphabetic text
+  if (/[a-zA-Z]{4,}/.test(s) && !hasTargetScript(t, target)) return false;
+  return true;
+}
+
+async function translateMyMemory(text, target) {
+  try {
+    const trimmed = String(text ?? "").trim();
+    if (!trimmed || trimmed.length > 480) return null;
+    const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(
+      trimmed,
+    )}&langpair=en|${encodeURIComponent(target)}`;
+    const response = await fetch(url, { headers: TRANSLATE_HEADERS });
+    if (!response.ok) return null;
+    const data = await response.json();
+    const out = String(data?.responseData?.translatedText ?? "").trim();
+    if (out && !data?.quotaFinished && isUsefulTranslation(trimmed, out, target)) {
+      return out;
+    }
+  } catch {}
+  return null;
+}
+
 async function translateSingle(text, target) {
-  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=${encodeURIComponent(
-    target,
-  )}&dt=t&q=${encodeURIComponent(text)}`;
-  const response = await fetch(url);
-  if (!response.ok) return text;
-  const data = await response.json();
-  if (!Array.isArray(data) || !Array.isArray(data[0])) return text;
-  return data[0].map((part) => (Array.isArray(part) ? part[0] ?? "" : "")).join("") || text;
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed) return text;
+  try {
+    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=${encodeURIComponent(
+      target,
+    )}&dt=t&q=${encodeURIComponent(trimmed)}`;
+    const response = await fetch(url, { headers: TRANSLATE_HEADERS });
+    if (response.ok) {
+      const data = await response.json();
+      if (Array.isArray(data) && Array.isArray(data[0])) {
+        const joined = data[0].map((part) => (Array.isArray(part) ? part[0] ?? "" : "")).join("").trim();
+        if (isUsefulTranslation(trimmed, joined, target)) return joined;
+      }
+    }
+  } catch {}
+  const fallback = await translateMyMemory(trimmed, target);
+  return fallback || text;
 }
 
 async function translateBatch(texts, target) {
@@ -700,14 +750,22 @@ async function translateBatch(texts, target) {
     target,
   )}&dt=t&q=${encodeURIComponent(joined)}`;
   try {
-    const response = await fetch(url);
-    if (!response.ok) return texts;
-    const data = await response.json();
-    if (!Array.isArray(data) || !Array.isArray(data[0])) return texts;
-    const full = data[0].map((part) => (Array.isArray(part) ? part[0] ?? "" : "")).join("");
-    const parts = full.split(/\s*\[\[999\]\]\s*/);
-    if (parts.length === texts.length) {
-      return parts.map((p, i) => p.trim() || texts[i]);
+    const response = await fetch(url, { headers: TRANSLATE_HEADERS });
+    if (response.ok) {
+      const data = await response.json();
+      if (Array.isArray(data) && Array.isArray(data[0])) {
+        const full = data[0].map((part) => (Array.isArray(part) ? part[0] ?? "" : "")).join("");
+        const parts = full.split(/\s*\[\[\s*999\s*\]\]\s*/);
+        if (parts.length === texts.length) {
+          return Promise.all(
+            parts.map(async (p, i) => {
+              const candidate = p.trim();
+              if (isUsefulTranslation(texts[i], candidate, target)) return candidate;
+              return translateSingle(texts[i], target);
+            }),
+          );
+        }
+      }
     }
   } catch {}
   return Promise.all(texts.map((t) => translateSingle(t, target).catch(() => t)));
@@ -730,8 +788,9 @@ app.post("/api/translate", async (req, res) => {
 
     for (const text of uniqueTexts) {
       const key = `${target}:${createHash("sha1").update(text).digest("hex")}`;
-      if (translationMemoryCache.has(key)) {
-        map[text] = translationMemoryCache.get(key);
+      const mem = translationMemoryCache.get(key);
+      if (mem && isUsefulTranslation(text, mem, target)) {
+        map[text] = mem;
       } else {
         missing.push({ text, key });
       }
@@ -747,7 +806,7 @@ app.post("/api/translate", async (req, res) => {
       const stillMissing = [];
       for (const item of missing) {
         const cached = dbByKey.get(item.key);
-        if (cached) {
+        if (cached && isUsefulTranslation(item.text, cached, target)) {
           translationMemoryCache.set(item.key, cached);
           map[item.text] = cached;
         } else {
@@ -755,7 +814,7 @@ app.post("/api/translate", async (req, res) => {
         }
       }
 
-      // Group into ~1500-char batches for fast, single-roundtrip translation
+      // Group into ~1500-char batches for fast translation
       const chunks = [];
       let current = [];
       let currentLen = 0;
@@ -778,10 +837,15 @@ app.post("/api/translate", async (req, res) => {
             target,
           );
           chunk.forEach((item, idx) => {
-            const translated = out[idx] || item.text;
-            translationMemoryCache.set(item.key, translated);
-            map[item.text] = translated;
-            translatedAll.push({ ...item, translated });
+            const candidate = out[idx] || item.text;
+            if (isUsefulTranslation(item.text, candidate, target)) {
+              translationMemoryCache.set(item.key, candidate);
+              map[item.text] = candidate;
+              translatedAll.push({ ...item, translated: candidate });
+            } else {
+              // Do NOT persist untranslated fallback into cache
+              map[item.text] = item.text;
+            }
           });
         }),
       );
