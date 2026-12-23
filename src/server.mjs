@@ -235,6 +235,22 @@ async function sendEmail({ to, subject, text, html }) {
   const smtpUser = (process.env.SMTP_USER || "").trim();
   const from = configuredFrom || (smtpUser ? `Meridian Press <${smtpUser}>` : "Meridian Press <no-reply@meridian.press>");
 
+  if (process.env.EMAIL_WEBHOOK_URL) {
+    const res = await fetch(process.env.EMAIL_WEBHOOK_URL.trim(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to, subject, text, html, from }),
+    });
+    if (!res.ok) {
+      throw new Error(`Email webhook error: ${res.status} ${await res.text()}`);
+    }
+    const payload = await res.json().catch(() => ({ ok: true }));
+    if (payload && payload.ok === false) {
+      throw new Error(`Email webhook rejected: ${payload.error || "unknown error"}`);
+    }
+    return { sent: true, provider: "webhook" };
+  }
+
   if (process.env.RESEND_API_KEY) {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
@@ -265,7 +281,7 @@ async function sendEmail({ to, subject, text, html }) {
     return { sent: true, provider: "smtp" };
   }
 
-  console.warn("[email] Email provider not configured (set RESEND_API_KEY or SMTP_* env vars).");
+  console.warn("[email] Email provider not configured (set EMAIL_WEBHOOK_URL, RESEND_API_KEY, or SMTP_* env vars).");
   return { sent: false, provider: "none" };
 }
 
@@ -1953,7 +1969,7 @@ app.post("/api/auth/:action", async (req, res, next) => {
       return res.json({ ok: true, cooldownSeconds: 60, message: "If your email requires verification, a new code has been sent." });
     }
     const latest = await emailOtps.findOne(
-      { userId: user.id, verifiedAt: null },
+      { userId: user.id, verifiedAt: null, $or: [{ purpose: "verify" }, { purpose: { $exists: false } }] },
       { sort: { createdAt: -1 } },
     );
     if (latest?.lastSentAt) {
@@ -1967,7 +1983,7 @@ app.post("/api/auth/:action", async (req, res, next) => {
         });
       }
     }
-    const mailResult = await issueEmailOtp(user).catch((err) => {
+    const mailResult = await issueEmailOtp(user, "verify").catch((err) => {
       console.error("[otp] Failed to resend verification email:", err.message);
       return { sent: false, error: err.message };
     });
