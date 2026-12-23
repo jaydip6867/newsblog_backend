@@ -3,6 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import net from "node:net";
 import tls from "node:tls";
+import dns from "node:dns/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
@@ -1767,7 +1768,24 @@ app.post("/api/auth/:action", async (req, res, next) => {
     const email = String(body.email ?? "").trim().toLowerCase();
     const password = String(body.password ?? "");
     if (name.length < 2) return res.status(400).json({ error: "Please enter your full name." });
-    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Please enter a valid email address." });
+    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Email address not found. Please enter a valid email and try again." });
+    const emailDomain = email.split("@")[1]?.toLowerCase() ?? "";
+    if (emailDomain) {
+      try {
+        const mx = await dns.resolveMx(emailDomain);
+        if (!mx || mx.length === 0) {
+          return res.status(400).json({
+            error: "Email address not found. Please check the email and enter it again.",
+          });
+        }
+      } catch (err) {
+        if (err && ["ENOTFOUND", "ENODATA", "EBADNAME"].includes(err.code)) {
+          return res.status(400).json({
+            error: "Email address not found. Please check the email and enter it again.",
+          });
+        }
+      }
+    }
     if (password.length < 8) return res.status(400).json({ error: "Use at least 8 characters for your password." });
 
     const { users } = await getCollections();
@@ -1840,7 +1858,7 @@ app.post("/api/auth/:action", async (req, res, next) => {
       email,
       emailSent: Boolean(mailResult?.sent),
       message: mailResult?.sent
-        ? "Account created! We sent a 6-digit verification code to your email."
+        ? "Account created! We sent a 6-digit verification code to your email. Please check your Inbox and Spam/Junk folder."
         : "Account created! Please verify your email address to unlock your dashboard.",
     });
   }
@@ -1949,14 +1967,14 @@ app.post("/api/auth/:action", async (req, res, next) => {
       emailSent: Boolean(mailResult?.sent),
       cooldownSeconds: 60,
       message: mailResult?.sent
-        ? "A new 6-digit verification code has been sent to your email."
+        ? "A new 6-digit verification code has been sent to your email. Please check your Inbox and Spam/Junk folder."
         : "Unable to send the verification email right now. Please try again later.",
     });
   }
 
   if (action === "forgot-password") {
     const email = String(body.email ?? "").trim().toLowerCase();
-    const genericMsg = "If an active account matches that email, we sent a 6-digit password reset OTP.";
+    const genericMsg = "If an active account matches that email, we sent a 6-digit password reset OTP. Please check your Inbox and Spam/Junk folder.";
     if (!EMAIL_RE.test(email)) {
       return res.status(400).json({ error: "Please enter a valid email address." });
     }
