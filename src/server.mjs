@@ -1937,8 +1937,11 @@ app.post("/api/auth/:action", async (req, res, next) => {
           { $set: nextAttempts >= maxAtt ? { attempts: nextAttempts, expiresAt: new Date(0) } : { attempts: nextAttempts } },
         );
         if (emailFails >= OTP_EMAIL_MAX_FAILS || nextAttempts >= maxAtt) {
+          const lockSec = checkOtpEmailLock(email) || Math.ceil(OTP_LOCK_MS / 1000);
+          res.setHeader("Retry-After", String(lockSec));
           return res.status(429).json({
-            error: "Too many incorrect attempts. Verification has been temporarily locked. Please wait before trying again.",
+            error: `Too many incorrect attempts. OTP verification and resend are temporarily blocked for ${Math.ceil(lockSec / 60)} minute(s).`,
+            retryAfter: lockSec,
           });
         }
         const remaining = Math.max(0, Math.min(maxAtt - nextAttempts, OTP_EMAIL_MAX_FAILS - emailFails));
