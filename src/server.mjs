@@ -1771,19 +1771,28 @@ app.post("/api/auth/:action", async (req, res, next) => {
     if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Email address not found. Please enter a valid email and try again." });
     const emailDomain = email.split("@")[1]?.toLowerCase() ?? "";
     if (emailDomain) {
+      let domainValid = true;
       try {
         const mx = await dns.resolveMx(emailDomain);
-        if (!mx || mx.length === 0) {
-          return res.status(400).json({
-            error: "Email address not found. Please check the email and enter it again.",
-          });
-        }
+        if (!mx || mx.length === 0) domainValid = false;
       } catch (err) {
         if (err && ["ENOTFOUND", "ENODATA", "EBADNAME"].includes(err.code)) {
-          return res.status(400).json({
-            error: "Email address not found. Please check the email and enter it again.",
-          });
+          domainValid = false;
+        } else {
+          // Fallback to OS resolver (fixes c-ares ECONNREFUSED on Windows/corporate DNS)
+          try {
+            await dns.lookup(emailDomain);
+          } catch (lookupErr) {
+            if (lookupErr && ["ENOTFOUND", "EAI_NONAME", "EBADNAME", "ENODATA"].includes(lookupErr.code)) {
+              domainValid = false;
+            }
+          }
         }
+      }
+      if (!domainValid) {
+        return res.status(400).json({
+          error: "Email address not found. Please check your email and enter it again.",
+        });
       }
     }
     if (password.length < 8) return res.status(400).json({ error: "Use at least 8 characters for your password." });
