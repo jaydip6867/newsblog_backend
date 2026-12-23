@@ -37,7 +37,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 function sessionCookieOptions() {
   return {
     httpOnly: true,
-    sameSite: IS_PROD ? "none" : "lax",
+    sameSite: "lax",
     secure: IS_PROD,
     path: "/",
     maxAge: SESSION_IDLE_MS,
@@ -47,7 +47,7 @@ function sessionCookieOptions() {
 function csrfCookieOptions() {
   return {
     httpOnly: false,
-    sameSite: IS_PROD ? "none" : "lax",
+    sameSite: "lax",
     secure: IS_PROD,
     path: "/",
     maxAge: MAX_AGE * 1000,
@@ -265,7 +265,7 @@ async function sendEmail({ to, subject, text, html }) {
   }
 
   console.warn("[email] Email provider not configured (set RESEND_API_KEY or SMTP_* env vars).");
-  return { sent: false, provider: "none", error: "Email provider is not configured on the server." };
+  return { sent: false, provider: "none" };
 }
 
 async function sendPasswordResetEmail({ to, name, resetUrl }) {
@@ -1172,6 +1172,10 @@ app.use((_req, res, next) => {
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
   res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self'; img-src 'self' data: https: blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; script-src 'self' 'unsafe-inline' https://pagead2.googlesyndication.com https://www.googletagmanager.com; connect-src 'self' https://newsblog-backend-ulss.onrender.com https://pagead2.googlesyndication.com; frame-src 'self' https://googleads.g.doubleclick.net; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+  );
   if (IS_PROD) {
     res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   }
@@ -1270,6 +1274,34 @@ function recordLoginFailure(email) {
   } else {
     rec.count += 1;
   }
+}
+
+const otpFailedByEmail = new Map();
+const OTP_EMAIL_MAX_FAILS = 5;
+const OTP_LOCK_MS = 15 * 60 * 1000;
+
+function checkOtpEmailLock(email) {
+  const rec = otpFailedByEmail.get(email);
+  if (!rec) return null;
+  if (rec.resetAt <= Date.now()) {
+    otpFailedByEmail.delete(email);
+    return null;
+  }
+  if (rec.count >= OTP_EMAIL_MAX_FAILS) {
+    return Math.max(1, Math.ceil((rec.resetAt - Date.now()) / 1000));
+  }
+  return null;
+}
+
+function recordOtpFailure(email) {
+  const now = Date.now();
+  const rec = otpFailedByEmail.get(email);
+  if (!rec || rec.resetAt <= now) {
+    otpFailedByEmail.set(email, { count: 1, resetAt: now + OTP_LOCK_MS });
+    return 1;
+  }
+  rec.count += 1;
+  return rec.count;
 }
 
 const publicFormRateLimit = createRateLimiter({
@@ -1612,7 +1644,7 @@ app.get("/api/catalog", async (req, res) => {
     } else if (rawCookie) {
       res.clearCookie(SESSION_COOKIE, {
         path: "/",
-        sameSite: IS_PROD ? "none" : "lax",
+        sameSite: "lax",
         secure: IS_PROD,
       });
     }
@@ -1629,7 +1661,7 @@ async function getSessionUser(req, res = null) {
     if (rawCookie && res) {
       res.clearCookie(SESSION_COOKIE, {
         path: "/",
-        sameSite: IS_PROD ? "none" : "lax",
+        sameSite: "lax",
         secure: IS_PROD,
       });
     }
@@ -1644,7 +1676,7 @@ async function getSessionUser(req, res = null) {
     if (res) {
       res.clearCookie(SESSION_COOKIE, {
         path: "/",
-        sameSite: IS_PROD ? "none" : "lax",
+        sameSite: "lax",
         secure: IS_PROD,
       });
     }
@@ -1674,7 +1706,7 @@ app.post("/api/auth/:action", async (req, res, next) => {
   if (action === "logout") {
     res.clearCookie(SESSION_COOKIE, {
       path: "/",
-      sameSite: IS_PROD ? "none" : "lax",
+      sameSite: "lax",
       secure: IS_PROD,
     });
     return res.json({ ok: true });
@@ -1817,6 +1849,13 @@ app.post("/api/auth/:action", async (req, res, next) => {
     if (!EMAIL_RE.test(email) || !/^\d{6}$/.test(otp)) {
       return res.status(400).json({ error: "Enter a valid 6-digit verification code." });
     }
+    const otpLockedSec = checkOtpEmailLock(email);
+    if (otpLockedSec) {
+      res.setHeader("Retry-After", String(otpLockedSec));
+      return res.status(429).json({
+        error: `Too many incorrect verification attempts. Please wait ${Math.ceil(otpLockedSec / 60)} minute(s) and try again.`,
+      });
+    }
     const { users, emailOtps } = await getCollections();
     const user = await users.findOne({ email }, { projection: { id: 1, emailVerified: 1 } });
     if (!user) return res.status(404).json({ error: "Account not found." });
@@ -1831,21 +1870,30 @@ app.post("/api/auth/:action", async (req, res, next) => {
       return res.status(400).json({ error: "Verification code expired. Please request a new code." });
     }
     if ((record.attempts ?? 0) >= (record.maxAttempts ?? OTP_MAX_ATTEMPTS)) {
-      return res.status(429).json({ error: "Too many incorrect attempts. Please resend a new verification code." });
+      return res.status(429).json({ error: "Too many incorrect attempts. Please request a new verification code." });
     }
     const expectedHash = record.purpose
       ? hashToken(`${user.id}:verify:${otp}`)
       : hashToken(`${user.id}:${otp}`);
     if (expectedHash !== record.otpHash) {
       const nextAttempts = (record.attempts ?? 0) + 1;
-      await emailOtps.updateOne({ _id: record._id }, { $set: { attempts: nextAttempts } });
-      const remaining = Math.max(0, (record.maxAttempts ?? OTP_MAX_ATTEMPTS) - nextAttempts);
+      const emailFails = recordOtpFailure(email);
+      const maxAtt = record.maxAttempts ?? OTP_MAX_ATTEMPTS;
+      await emailOtps.updateOne(
+        { _id: record._id },
+        { $set: nextAttempts >= maxAtt ? { attempts: nextAttempts, expiresAt: new Date(0) } : { attempts: nextAttempts } },
+      );
+      if (emailFails >= OTP_EMAIL_MAX_FAILS || nextAttempts >= maxAtt) {
+        return res.status(429).json({
+          error: "Too many incorrect attempts. Verification has been temporarily locked. Please wait before trying again.",
+        });
+      }
+      const remaining = Math.max(0, Math.min(maxAtt - nextAttempts, OTP_EMAIL_MAX_FAILS - emailFails));
       return res.status(400).json({
-        error: remaining > 0
-          ? `Incorrect code. ${remaining} attempt(s) remaining.`
-          : "Too many incorrect attempts. Please resend a new verification code.",
+        error: `Incorrect code. ${remaining} attempt(s) remaining.`,
       });
     }
+    otpFailedByEmail.delete(email);
     await Promise.all([
       emailOtps.updateOne({ _id: record._id }, { $set: { verifiedAt: new Date() } }),
       users.updateOne({ id: user.id }, { $set: { emailVerified: true } }),
@@ -1892,9 +1940,7 @@ app.post("/api/auth/:action", async (req, res, next) => {
       cooldownSeconds: 60,
       message: mailResult?.sent
         ? "A new 6-digit verification code has been sent to your email."
-        : mailResult?.error
-          ? `Verification code generated, but email could not be sent: ${mailResult.error}`
-          : "A new verification code was generated, but email delivery is not configured on the server.",
+        : "Unable to send the verification email right now. Please try again later.",
     });
   }
 
@@ -1939,7 +1985,7 @@ app.post("/api/auth/:action", async (req, res, next) => {
         cooldownSeconds: 60,
         message: emailSent
           ? genericMsg
-          : "Reset OTP generated, but email delivery failed. Please check SMTP/Resend settings.",
+          : "Unable to send the reset code right now. Please try again later.",
       });
     } catch (error) {
       console.error("[forgot-password]", error.message);
@@ -1958,6 +2004,13 @@ app.post("/api/auth/:action", async (req, res, next) => {
       return res.status(400).json({ error: "Use at least 8 characters for your new password." });
     }
     try {
+      const otpLockedSec = checkOtpEmailLock(email);
+      if (otpLockedSec) {
+        res.setHeader("Retry-After", String(otpLockedSec));
+        return res.status(429).json({
+          error: `Too many incorrect OTP attempts. Please wait ${Math.ceil(otpLockedSec / 60)} minute(s) and try again.`,
+        });
+      }
       const { users, emailOtps } = await getCollections();
       const user = await users.findOne(
         { email, status: "active" },
@@ -1978,14 +2031,23 @@ app.post("/api/auth/:action", async (req, res, next) => {
       const expectedHash = hashToken(`${user.id}:reset:${otp}`);
       if (expectedHash !== record.otpHash) {
         const nextAttempts = (record.attempts ?? 0) + 1;
-        await emailOtps.updateOne({ _id: record._id }, { $set: { attempts: nextAttempts } });
-        const remaining = Math.max(0, (record.maxAttempts ?? OTP_MAX_ATTEMPTS) - nextAttempts);
+        const emailFails = recordOtpFailure(email);
+        const maxAtt = record.maxAttempts ?? OTP_MAX_ATTEMPTS;
+        await emailOtps.updateOne(
+          { _id: record._id },
+          { $set: nextAttempts >= maxAtt ? { attempts: nextAttempts, expiresAt: new Date(0) } : { attempts: nextAttempts } },
+        );
+        if (emailFails >= OTP_EMAIL_MAX_FAILS || nextAttempts >= maxAtt) {
+          return res.status(429).json({
+            error: "Too many incorrect OTP attempts. Password reset has been temporarily locked. Please try again later.",
+          });
+        }
+        const remaining = Math.max(0, Math.min(maxAtt - nextAttempts, OTP_EMAIL_MAX_FAILS - emailFails));
         return res.status(400).json({
-          error: remaining > 0
-            ? `Incorrect OTP. ${remaining} attempt(s) remaining.`
-            : "Too many incorrect attempts. Please request a new OTP.",
+          error: `Incorrect OTP. ${remaining} attempt(s) remaining.`,
         });
       }
+      otpFailedByEmail.delete(email);
 
       await Promise.all([
         emailOtps.updateOne({ _id: record._id }, { $set: { verifiedAt: new Date() } }),
@@ -1994,7 +2056,7 @@ app.post("/api/auth/:action", async (req, res, next) => {
       loginFailedByEmail.delete(email);
       res.clearCookie(SESSION_COOKIE, {
         path: "/",
-        sameSite: IS_PROD ? "none" : "lax",
+        sameSite: "lax",
         secure: IS_PROD,
       });
       return res.json({ ok: true, message: "Your password has been updated. You can now sign in." });
