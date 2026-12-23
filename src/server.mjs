@@ -1022,6 +1022,7 @@ async function loadCatalog() {
       id: row.id,
       name: row.name,
       email: row.email,
+      phone: row.phone ?? null,
       subject: row.subject,
       body: row.body,
       read: Boolean(row.read),
@@ -1780,15 +1781,41 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
   if (action === "message") {
     const name = clean(body.name, 120);
     const email = clean(body.email, 200).toLowerCase();
+    const phone = clean(body.phone, 40);
+    const phoneDigits = phone.replace(/\D/g, "");
     const subject = clean(body.subject, 200);
     const message = clean(body.body, 4000);
     if (name.length < 2) return res.status(400).json({ error: "Please tell us your name." });
     if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Enter a valid email address." });
+    if (phoneDigits.length < 7 || phoneDigits.length > 15) {
+      return res.status(400).json({ error: "Enter a valid contact number (7–15 digits)." });
+    }
     if (subject.length < 3 || message.length < 10) {
       return res.status(400).json({ error: "Add a subject and a message of at least 10 characters." });
     }
     const id = await getNextSequence("messages");
-    await cols.messages.insertOne({ id, name, email, subject, body: message, read: false, createdAt: new Date() });
+    const createdAt = new Date();
+    await cols.messages.insertOne({ id, name, email, phone, subject, body: message, read: false, createdAt });
+
+    const sheetWebhook = (process.env.GOOGLE_SHEET_WEBHOOK_URL || "").trim();
+    if (sheetWebhook) {
+      fetch(sheetWebhook, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id,
+          name,
+          email,
+          phone,
+          subject,
+          message,
+          createdAt: createdAt.toISOString(),
+        }),
+      }).catch((err) => {
+        console.error("[sheets] Failed to sync contact message to Google Sheet:", err.message);
+      });
+    }
+
     return res.json({ message: "Thanks — your message is with the editorial desk. We reply within two working days." });
   }
 
