@@ -1267,6 +1267,101 @@ const otpSendIpLimit = createRateLimiter({
   max: 5,
   message: "Too many OTP requests. Please wait 15 minutes before trying again.",
 });
+const captchaIpLimit = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  max: 30,
+  message: "Too many CAPTCHA requests. Please wait a few minutes and try again.",
+});
+
+const CAPTCHA_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const CAPTCHA_TTL_MS = 5 * 60 * 1000;
+const captchaChallenges = new Map();
+
+function pruneCaptchas() {
+  const now = Date.now();
+  for (const [id, entry] of captchaChallenges.entries()) {
+    if (entry.expiresAt <= now) captchaChallenges.delete(id);
+  }
+  if (captchaChallenges.size > 5000) {
+    const excess = captchaChallenges.size - 4000;
+    let removed = 0;
+    for (const key of captchaChallenges.keys()) {
+      captchaChallenges.delete(key);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
+}
+
+function createCaptchaChallenge() {
+  pruneCaptchas();
+  let code = "";
+  for (let i = 0; i < 5; i += 1) {
+    code += CAPTCHA_ALPHABET[randomInt(0, CAPTCHA_ALPHABET.length)];
+  }
+  const captchaId = randomBytes(12).toString("hex");
+  captchaChallenges.set(captchaId, {
+    hash: hashToken(`captcha:${captchaId}:${code}`),
+    expiresAt: Date.now() + CAPTCHA_TTL_MS,
+  });
+
+  const palette = ["#0f172a", "#1e3a8a", "#1d4ed8", "#334155", "#0369a1"];
+  const charsSvg = code
+    .split("")
+    .map((ch, idx) => {
+      const x = 22 + idx * 29 + randomInt(-2, 3);
+      const y = 32 + randomInt(-3, 4);
+      const rot = randomInt(-14, 15);
+      const color = palette[randomInt(0, palette.length)];
+      return `<text x="${x}" y="${y}" fill="${color}" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="26" font-weight="700" transform="rotate(${rot} ${x} ${y})">${ch}</text>`;
+    })
+    .join("");
+
+  const linesSvg = Array.from({ length: 3 }, () => {
+    const y1 = randomInt(8, 42);
+    const y2 = randomInt(8, 42);
+    const cy = randomInt(4, 44);
+    const stroke = randomInt(0, 1) === 0 ? "#93c5fd" : "#cbd5e1";
+    return `<path d="M 4 ${y1} Q 84 ${cy} 164 ${y2}" fill="none" stroke="${stroke}" stroke-width="1.5" opacity="0.65"/>`;
+  }).join("");
+
+  const dotsSvg = Array.from({ length: 16 }, () => {
+    const cx = randomInt(6, 162);
+    const cy = randomInt(5, 43);
+    const r = randomInt(1, 2);
+    return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="#64748b" opacity="0.28"/>`;
+  }).join("");
+
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="168" height="48" viewBox="0 0 168 48" role="img" aria-label="Security verification code">` +
+    `<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#f8fafc"/><stop offset="100%" stop-color="#eff6ff"/></linearGradient></defs>` +
+    `<rect width="168" height="48" rx="8" fill="url(#bg)"/>` +
+    dotsSvg +
+    linesSvg +
+    charsSvg +
+    `</svg>`;
+
+  return {
+    captchaId,
+    image: `data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}`,
+    expiresIn: Math.floor(CAPTCHA_TTL_MS / 1000),
+  };
+}
+
+function verifyCaptchaChallenge(captchaId, captchaAnswer) {
+  const id = String(captchaId ?? "").trim();
+  const ans = String(captchaAnswer ?? "").trim().toUpperCase();
+  if (!id || !ans) return false;
+  const entry = captchaChallenges.get(id);
+  captchaChallenges.delete(id); // single-use
+  if (!entry || entry.expiresAt <= Date.now()) return false;
+  return hashToken(`captcha:${id}:${ans}`) === entry.hash;
+}
+
+app.get("/api/auth/captcha", captchaIpLimit, (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  return res.json(createCaptchaChallenge());
+});
 const loginFailedByEmail = new Map();
 const LOGIN_EMAIL_MAX_FAILS = 5;
 const LOGIN_LOCK_MS = 15 * 60 * 1000;
@@ -1784,8 +1879,17 @@ app.post("/api/auth/:action", async (req, res, next) => {
     const name = String(body.name ?? "").trim();
     const email = String(body.email ?? "").trim().toLowerCase();
     const password = String(body.password ?? "");
+    const captchaId = String(body.captchaId ?? "").trim();
+    const captchaAnswer = String(body.captchaAnswer ?? "").trim();
     if (name.length < 2) return res.status(400).json({ error: "Please enter your full name." });
     if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Email address not found. Please enter a valid email and try again." });
+    if (password.length < 8) return res.status(400).json({ error: "Use at least 8 characters for your password." });
+    if (!verifyCaptchaChallenge(captchaId, captchaAnswer)) {
+      return res.status(400).json({
+        error: "Incorrect or expired CAPTCHA code. Please enter the new code shown and try again.",
+        captchaInvalid: true,
+      });
+    }
     const emailDomain = email.split("@")[1]?.toLowerCase() ?? "";
     if (emailDomain) {
       let domainValid = true;
@@ -1812,7 +1916,6 @@ app.post("/api/auth/:action", async (req, res, next) => {
         });
       }
     }
-    if (password.length < 8) return res.status(400).json({ error: "Use at least 8 characters for your password." });
 
     const { users, pendingSignups } = await getCollections();
     const existing = await users.findOne({ email }, { projection: { id: 1 } });
@@ -1988,8 +2091,17 @@ app.post("/api/auth/:action", async (req, res, next) => {
         href: "/admin/users",
         tone: "emerald",
       });
-      res.cookie(SESSION_COOKIE, createSessionToken(id), sessionCookieOptions());
-      return res.json({ ok: true, message: "Email verified and account created! Welcome to your writer dashboard." });
+      res.clearCookie(SESSION_COOKIE, {
+        path: "/",
+        sameSite: "lax",
+        secure: IS_PROD,
+      });
+      return res.json({
+        ok: true,
+        pendingCreated: true,
+        email: pending.email,
+        message: "Account created and email verified! Please sign in to continue.",
+      });
     }
 
     // 2. Legacy fallback for older unverified accounts created before OTP-first signup
@@ -2364,21 +2476,41 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
 
     const sheetWebhook = (process.env.GOOGLE_SHEET_WEBHOOK_URL || "").trim();
     if (sheetWebhook) {
-      fetch(sheetWebhook, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id,
-          name,
-          email,
-          phone,
-          subject,
-          message,
-          createdAt: createdAt.toISOString(),
-        }),
-      }).catch((err) => {
-        console.error("[sheets] Failed to sync contact message to Google Sheet:", err.message);
-      });
+      void (async () => {
+        try {
+          const sheetRes = await fetch(sheetWebhook, {
+            method: "POST",
+            redirect: "follow",
+            headers: { "Content-Type": "application/json" },
+            signal: AbortSignal.timeout(12000),
+            body: JSON.stringify({
+              action: "contact",
+              id,
+              name,
+              email,
+              phone,
+              subject,
+              message,
+              createdAt: createdAt.toISOString(),
+            }),
+          });
+          const rawText = await sheetRes.text().catch(() => "");
+          if (!sheetRes.ok) {
+            console.error("[sheets] Google Sheet webhook returned HTTP", sheetRes.status, rawText.slice(0, 200));
+            return;
+          }
+          try {
+            const parsed = rawText ? JSON.parse(rawText) : { ok: true };
+            if (parsed && parsed.ok === false) {
+              console.error("[sheets] Google Sheet webhook rejected row:", parsed.error || rawText.slice(0, 200));
+            }
+          } catch {
+            // Non-JSON 200 response from Apps Script is fine
+          }
+        } catch (err) {
+          console.error("[sheets] Failed to sync contact message to Google Sheet:", err.message);
+        }
+      })();
     }
 
     return res.json({ message: "Thanks — your message is with the editorial desk. We reply within two working days." });
