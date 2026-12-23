@@ -1913,6 +1913,7 @@ app.post("/api/auth/:action", async (req, res, next) => {
       res.setHeader("Retry-After", String(otpLockedSec));
       return res.status(429).json({
         error: `Too many incorrect verification attempts. Please wait ${Math.ceil(otpLockedSec / 60)} minute(s) and try again.`,
+        retryAfter: otpLockedSec,
       });
     }
     const { users, emailOtps, pendingSignups } = await getCollections();
@@ -2016,8 +2017,11 @@ app.post("/api/auth/:action", async (req, res, next) => {
         { $set: nextAttempts >= maxAtt ? { attempts: nextAttempts, expiresAt: new Date(0) } : { attempts: nextAttempts } },
       );
       if (emailFails >= OTP_EMAIL_MAX_FAILS || nextAttempts >= maxAtt) {
+        const lockSec = checkOtpEmailLock(email) || Math.ceil(OTP_LOCK_MS / 1000);
+        res.setHeader("Retry-After", String(lockSec));
         return res.status(429).json({
-          error: "Too many incorrect attempts. Verification has been temporarily locked. Please wait before trying again.",
+          error: `Too many incorrect attempts. OTP verification and resend are temporarily blocked for ${Math.ceil(lockSec / 60)} minute(s).`,
+          retryAfter: lockSec,
         });
       }
       const remaining = Math.max(0, Math.min(maxAtt - nextAttempts, OTP_EMAIL_MAX_FAILS - emailFails));
@@ -2046,6 +2050,14 @@ app.post("/api/auth/:action", async (req, res, next) => {
     const email = String(body.email ?? "").trim().toLowerCase();
     if (!EMAIL_RE.test(email)) {
       return res.status(400).json({ error: "Please enter a valid email address." });
+    }
+    const otpLockedSec = checkOtpEmailLock(email);
+    if (otpLockedSec) {
+      res.setHeader("Retry-After", String(otpLockedSec));
+      return res.status(429).json({
+        error: `Too many incorrect attempts. Resend OTP is temporarily blocked for ${Math.ceil(otpLockedSec / 60)} minute(s).`,
+        retryAfter: otpLockedSec,
+      });
     }
     const { users, emailOtps, pendingSignups } = await getCollections();
 
@@ -2133,6 +2145,14 @@ app.post("/api/auth/:action", async (req, res, next) => {
     if (!EMAIL_RE.test(email)) {
       return res.status(400).json({ error: "Please enter a valid email address." });
     }
+    const otpLockedSec = checkOtpEmailLock(email);
+    if (otpLockedSec) {
+      res.setHeader("Retry-After", String(otpLockedSec));
+      return res.status(429).json({
+        error: `Too many incorrect OTP attempts. Resend OTP is temporarily blocked for ${Math.ceil(otpLockedSec / 60)} minute(s).`,
+        retryAfter: otpLockedSec,
+      });
+    }
     try {
       const { users, emailOtps } = await getCollections();
       const user = await users.findOne(
@@ -2192,6 +2212,7 @@ app.post("/api/auth/:action", async (req, res, next) => {
         res.setHeader("Retry-After", String(otpLockedSec));
         return res.status(429).json({
           error: `Too many incorrect OTP attempts. Please wait ${Math.ceil(otpLockedSec / 60)} minute(s) and try again.`,
+          retryAfter: otpLockedSec,
         });
       }
       const { users, emailOtps } = await getCollections();
@@ -2221,8 +2242,11 @@ app.post("/api/auth/:action", async (req, res, next) => {
           { $set: nextAttempts >= maxAtt ? { attempts: nextAttempts, expiresAt: new Date(0) } : { attempts: nextAttempts } },
         );
         if (emailFails >= OTP_EMAIL_MAX_FAILS || nextAttempts >= maxAtt) {
+          const lockSec = checkOtpEmailLock(email) || Math.ceil(OTP_LOCK_MS / 1000);
+          res.setHeader("Retry-After", String(lockSec));
           return res.status(429).json({
-            error: "Too many incorrect OTP attempts. Password reset has been temporarily locked. Please try again later.",
+            error: `Too many incorrect OTP attempts. OTP verification and resend are temporarily blocked for ${Math.ceil(lockSec / 60)} minute(s).`,
+            retryAfter: lockSec,
           });
         }
         const remaining = Math.max(0, Math.min(maxAtt - nextAttempts, OTP_EMAIL_MAX_FAILS - emailFails));
