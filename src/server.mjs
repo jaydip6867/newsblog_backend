@@ -1614,9 +1614,11 @@ function sanitizeCatalogForUser(catalog, user) {
     ),
   );
 
-  const safeNotifications = user
-    ? (catalog.notifications ?? []).filter((n) => n.audience === "writer" && n.userId === user.id)
-    : [];
+  const safeNotifications = (catalog.notifications ?? []).filter(
+    (n) =>
+      n.audience === "all" ||
+      (user && n.audience === "writer" && n.userId === user.id),
+  );
 
   return {
     ...catalog,
@@ -1898,6 +1900,14 @@ app.post("/api/auth/:action", async (req, res, next) => {
       emailOtps.updateOne({ _id: record._id }, { $set: { verifiedAt: new Date() } }),
       users.updateOne({ id: user.id }, { $set: { emailVerified: true } }),
     ]);
+    void recordNotification({
+      audience: "admin",
+      type: "verified",
+      title: `Writer verified email: ${email}`,
+      description: "Their writer account is now verified and unlocked for publishing.",
+      href: "/admin/users",
+      tone: "emerald",
+    });
     res.cookie(SESSION_COOKIE, createSessionToken(user.id), sessionCookieOptions());
     return res.json({ ok: true, message: "Email verified! Welcome to your writer dashboard." });
   }
@@ -2179,7 +2189,10 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
     const name = clean(body.name, 120);
     const email = clean(body.email, 200).toLowerCase();
     const text = clean(body.body, 2000);
-    const postRow = await cols.posts.findOne({ slug: postSlug }, { projection: { id: 1 } });
+    const postRow = await cols.posts.findOne(
+      { slug: postSlug },
+      { projection: { id: 1, title: 1, slug: 1, authorId: 1 } },
+    );
     if (!postRow) return res.status(404).json({ error: "That article could not be found." });
     if (name.length < 2 || !EMAIL_RE.test(email) || text.length < 3) {
       return res.status(400).json({ error: "Add your name, a valid email and a comment." });
@@ -2193,6 +2206,25 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
       body: text,
       status: "pending",
       createdAt: new Date(),
+    });
+    if (postRow.authorId) {
+      void recordNotification({
+        audience: "writer",
+        userId: postRow.authorId,
+        type: "comment",
+        title: `New comment on: ${postRow.title}`,
+        description: `${name} commented: "${text.slice(0, 120)}${text.length > 120 ? "…" : ""}"`,
+        href: `/blog/${postRow.slug}`,
+        tone: "blue",
+      });
+    }
+    void recordNotification({
+      audience: "admin",
+      type: "comment",
+      title: `New comment awaiting moderation`,
+      description: `${name} commented on "${postRow.title}".`,
+      href: `/blog/${postRow.slug}`,
+      tone: "amber",
     });
     return res.json({ message: "Thanks — your comment is awaiting moderation and will appear shortly." });
   }
@@ -2450,6 +2482,14 @@ app.patch("/api/admin/:resource", async (req, res) => {
           href: `/blog/${current.slug}`,
           tone: "emerald",
         });
+        void recordNotification({
+          audience: "all",
+          type: "new-blog",
+          title: `New blog: ${current.title}`,
+          description: current.excerpt ? String(current.excerpt).slice(0, 160) : "A new article is now live on Meridian Press.",
+          href: `/blog/${current.slug}`,
+          tone: "emerald",
+        });
         return res.json({ message: "Post approved and published." });
       }
       if (action === "reject") {
@@ -2575,10 +2615,28 @@ app.patch("/api/admin/:resource", async (req, res) => {
           return res.status(400).json({ error: "Admin accounts cannot be set inactive." });
         }
         await cols.users.updateOne({ id: numericId }, { $set: { status: "inactive" } });
+        void recordNotification({
+          audience: "writer",
+          userId: numericId,
+          type: "account",
+          title: "Account set to inactive",
+          description: "Your writer account was set to inactive by an administrator.",
+          href: "/writer/login",
+          tone: "red",
+        });
         return res.json({ message: "Writer set to inactive." });
       }
       if (action === "activate" || action === "approve") {
         await cols.users.updateOne({ id: numericId }, { $set: { status: "active" } });
+        void recordNotification({
+          audience: "writer",
+          userId: numericId,
+          type: "account",
+          title: "Account activated",
+          description: "Your writer account is now active. Welcome back!",
+          href: "/writer/dashboard",
+          tone: "emerald",
+        });
         return res.json({ message: "Writer set to active." });
       }
       if (action === "make-admin") {
