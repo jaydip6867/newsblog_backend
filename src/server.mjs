@@ -515,7 +515,14 @@ function markdownToBlocks(markdown) {
     const ulMatch = line.match(/^(\s*)[-*]\s+(.*)$/);
     const olMatch = line.match(/^(\s*)\d+\.\s+(.*)$/);
     const imageMatch = trimmed.match(/^!\[(.*?)\]\((.*?)(?:\s+"(.*?)")?\)$/);
-    if (trimmed === "[AD]") {
+    if (/^<p align="(left|center|right|justify)">([\s\S]*?)<\/p>$/i.test(trimmed)) {
+      flushParagraph();
+      flushList();
+      const alignMatch = trimmed.match(/^<p align="(left|center|right|justify)">([\s\S]*?)<\/p>$/i);
+      if (alignMatch) {
+        blocks.push({ type: "p", text: alignMatch[2].trim(), align: alignMatch[1].toLowerCase() });
+      }
+    } else if (trimmed === "[AD]") {
       flushParagraph();
       flushList();
       blocks.push({ type: "ad" });
@@ -1124,10 +1131,10 @@ app.use((req, res, next) => {
   next();
 });
 
-// CSRF enforcement on state-changing API routes (except stateless /api/translate)
+// CSRF enforcement on state-changing API routes (except stateless /api/translate and /api/views)
 app.use("/api", (req, res, next) => {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
-  if (req.path === "/translate") return next();
+  if (req.path === "/translate" || req.path === "/views") return next();
 
   const origin = req.get("origin");
   if (origin && !isOriginAllowed(origin)) {
@@ -1162,6 +1169,28 @@ const translateRateLimit = createRateLimiter({
   windowMs: 60 * 1000,
   max: 90,
   message: "Translation rate limit reached. Please wait a moment.",
+});
+const viewsRateLimit = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 120,
+  message: "Too many view events.",
+});
+
+app.post("/api/views", viewsRateLimit, async (req, res) => {
+  try {
+    const slug = String(req.body?.slug ?? "").trim();
+    if (!slug) return res.status(400).json({ error: "Slug is required." });
+    const { posts } = await getCollections();
+    const result = await posts.findOneAndUpdate(
+      { slug, status: "published" },
+      { $inc: { views: 1 } },
+      { returnDocument: "after", projection: { _id: 0, views: 1 } },
+    );
+    if (!result) return res.status(404).json({ error: "Article not found." });
+    return res.json({ views: result.views ?? 0 });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
 });
 
 app.use("/uploads", express.static(path.join(BACKEND_DIR, "uploads"), { maxAge: "7d" }));
@@ -1896,9 +1925,9 @@ app.post("/api/admin/:resource", async (req, res) => {
       const rawTags = Array.isArray(body.tags)
         ? body.tags.map((t) => String(t ?? "").trim()).filter((t) => t.length >= 2)
         : [];
-      if (rawTags.length === 0) {
+      if (body.action === "submit" && rawTags.length === 0) {
         return res.status(400).json({
-          error: "Add at least one tag (keyword for search) — tags are required.",
+          error: "Add at least one tag (keyword for search) — tags are required to submit for review.",
         });
       }
       const content = markdownToBlocks(String(body.content ?? body.body ?? ""));
@@ -2104,9 +2133,9 @@ app.patch("/api/admin/:resource", async (req, res) => {
       const rawTags = Array.isArray(body.tags)
         ? body.tags.map((t) => String(t ?? "").trim()).filter((t) => t.length >= 2)
         : null;
-      if (rawTags !== null && rawTags.length === 0) {
+      if (action === "submit" && rawTags !== null && rawTags.length === 0) {
         return res.status(400).json({
-          error: "Add at least one tag (keyword for search) — tags are required.",
+          error: "Add at least one tag (keyword for search) — tags are required to submit for review.",
         });
       }
       const tagIds = rawTags && rawTags.length ? await ensureTags(rawTags) : null;
