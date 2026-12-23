@@ -1100,6 +1100,7 @@ async function loadCatalog() {
       width: row.width ?? 1200,
       height: row.height ?? 800,
       format: row.format ?? "webp",
+      status: row.status === "inactive" ? "inactive" : "active",
       createdAt: toIso(row.createdAt),
     })),
     messages: messageRows.map((row) => ({
@@ -2760,9 +2761,17 @@ app.post("/api/admin/:resource", async (req, res) => {
         width,
         height,
         format: dataUrl ? "webp" : String(body.format ?? "webp").toLowerCase(),
+        status: body.status === "inactive" ? "inactive" : "active",
         createdAt: new Date(),
       });
-      return res.status(201).json({ media: { id, ownerId: sessionUser.id, url } });
+      return res.status(201).json({
+        media: {
+          id,
+          ownerId: sessionUser.id,
+          url,
+          status: body.status === "inactive" ? "inactive" : "active",
+        },
+      });
     }
 
     return res.status(404).json({ error: "Unknown resource." });
@@ -3068,8 +3077,21 @@ app.patch("/api/admin/:resource", async (req, res) => {
       if (body.url !== undefined) updates.url = String(body.url).trim();
       if (body.alt !== undefined) updates.alt = String(body.alt).trim();
       if (body.caption !== undefined) updates.caption = String(body.caption).trim();
+      if (body.status !== undefined) {
+        if (!["active", "inactive"].includes(body.status)) {
+          return res.status(400).json({ error: "Status must be active or inactive." });
+        }
+        updates.status = body.status;
+      }
       if (Object.keys(updates).length) await cols.media.updateOne({ id: numericId }, { $set: updates });
-      return res.json({ message: "Media updated." });
+      return res.json({
+        message:
+          updates.status === "inactive"
+            ? "Image set to inactive."
+            : updates.status === "active" && Object.keys(updates).length === 1
+              ? "Image set to active."
+              : "Media updated.",
+      });
     }
 
     if (resource === "messages") {
