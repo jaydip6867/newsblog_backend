@@ -3,13 +3,14 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import net from "node:net";
 import tls from "node:tls";
+import dns from "node:dns/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
-import { MongoClient } from "mongodb";
+import { Binary, MongoClient } from "mongodb";
 import sharp from "sharp";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -37,7 +38,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 function sessionCookieOptions() {
   return {
     httpOnly: true,
-    sameSite: IS_PROD ? "none" : "lax",
+    sameSite: "lax",
     secure: IS_PROD,
     path: "/",
     maxAge: SESSION_IDLE_MS,
@@ -47,7 +48,7 @@ function sessionCookieOptions() {
 function csrfCookieOptions() {
   return {
     httpOnly: false,
-    sameSite: IS_PROD ? "none" : "lax",
+    sameSite: "lax",
     secure: IS_PROD,
     path: "/",
     maxAge: MAX_AGE * 1000,
@@ -97,41 +98,73 @@ function getAppBaseUrl(req) {
   return "http://localhost:5173";
 }
 
+function smtpDotStuff(value) {
+  return String(value ?? "")
+    .replace(/\r?\n/g, "\r\n")
+    .replace(/^\./gm, "..");
+}
+
+function createSmtpReader(socket) {
+  let buffer = "";
+  const waiters = [];
+  const onData = (chunk) => {
+    buffer += chunk.toString("utf8");
+    while (waiters.length) {
+      const lines = buffer.split(/\r?\n/);
+      let endIdx = -1;
+      for (let i = 0; i < lines.length - 1; i++) {
+        if (/^\d{3} /.test(lines[i])) {
+          endIdx = i;
+          break;
+        }
+      }
+      if (endIdx === -1) break;
+      const code = Number(lines[endIdx].slice(0, 3));
+      const resp = lines.slice(0, endIdx + 1).join("\n");
+      buffer = lines.slice(endIdx + 1).join("\n");
+      const { resolve } = waiters.shift();
+      resolve({ code, resp });
+    }
+  };
+  const onError = (err) => {
+    while (waiters.length) waiters.shift().reject(err);
+  };
+  const onClose = () => {
+    onError(new Error("SMTP connection closed unexpectedly."));
+  };
+  socket.on("data", onData);
+  socket.on("error", onError);
+  socket.on("close", onClose);
+  const waitLine = () => new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+  const detach = () => {
+    socket.off("data", onData);
+    socket.off("error", onError);
+    socket.off("close", onClose);
+  };
+  return { waitLine, detach };
+}
+
 async function sendSmtpMail({ host, port, user, pass, from, to, subject, text, html }) {
-  const useTls = port === 465;
-  const socket = useTls
-    ? tls.connect({ host, port, servername: host })
-    : net.connect({ host, port });
+  const cleanPass = String(pass ?? "").replace(/\s+/g, "");
+  const cleanHost = String(host ?? "").trim();
+  const useImplicitTls = port === 465;
+
+  let socket = useImplicitTls
+    ? tls.connect({ host: cleanHost, port, servername: cleanHost })
+    : net.connect({ host: cleanHost, port });
+  socket.setTimeout(15_000, () => {
+    socket.destroy(new Error(`SMTP connection timed out after 15s (${cleanHost}:${port}).`));
+  });
 
   await new Promise((resolve, reject) => {
-    socket.once(useTls ? "secureConnect" : "connect", resolve);
+    socket.once(useImplicitTls ? "secureConnect" : "connect", resolve);
     socket.once("error", reject);
   });
 
-  let buffer = "";
-  const waitLine = () =>
-    new Promise((resolve, reject) => {
-      const onData = (chunk) => {
-        buffer += chunk.toString("utf8");
-        const lines = buffer.split(/\r?\n/);
-        for (let i = 0; i < lines.length - 1; i++) {
-          if (/^\d{3} /.test(lines[i])) {
-            socket.off("data", onData);
-            socket.off("error", reject);
-            const code = Number(lines[i].slice(0, 3));
-            const resp = lines.slice(0, i + 1).join("\n");
-            buffer = lines.slice(i + 1).join("\n");
-            return resolve({ code, resp });
-          }
-        }
-      };
-      socket.on("data", onData);
-      socket.once("error", reject);
-    });
-
+  let reader = createSmtpReader(socket);
   const cmd = async (line, expected) => {
     socket.write(`${line}\r\n`);
-    const res = await waitLine();
+    const res = await reader.waitLine();
     if (expected && !expected.includes(res.code)) {
       throw new Error(`SMTP error (${res.code}): ${res.resp}`);
     }
@@ -139,14 +172,32 @@ async function sendSmtpMail({ host, port, user, pass, from, to, subject, text, h
   };
 
   try {
-    await waitLine();
+    await reader.waitLine();
     await cmd(`EHLO meridian.press`, [250]);
-    if (user && pass) {
+
+    if (!useImplicitTls) {
+      await cmd("STARTTLS", [220]);
+      reader.detach();
+      const plainSocket = socket;
+      socket = tls.connect({ socket: plainSocket, servername: cleanHost });
+      socket.setTimeout(15_000, () => {
+        socket.destroy(new Error(`SMTP TLS connection timed out (${cleanHost}:${port}).`));
+      });
+      await new Promise((resolve, reject) => {
+        socket.once("secureConnect", resolve);
+        socket.once("error", reject);
+      });
+      reader = createSmtpReader(socket);
+      await cmd(`EHLO meridian.press`, [250]);
+    }
+
+    if (user && cleanPass) {
       await cmd("AUTH LOGIN", [334]);
-      await cmd(Buffer.from(user).toString("base64"), [334]);
-      await cmd(Buffer.from(pass).toString("base64"), [235]);
+      await cmd(Buffer.from(String(user).trim()).toString("base64"), [334]);
+      await cmd(Buffer.from(cleanPass).toString("base64"), [235]);
     }
     const cleanFrom = from.match(/<([^>]+)>/)?.[1] || from;
+    const msgDomain = cleanFrom.split("@")[1] || "meridian.press";
     await cmd(`MAIL FROM:<${cleanFrom}>`, [250]);
     await cmd(`RCPT TO:<${to}>`, [250, 251]);
     await cmd("DATA", [354]);
@@ -155,29 +206,35 @@ async function sendSmtpMail({ host, port, user, pass, from, to, subject, text, h
       `From: ${from}`,
       `To: ${to}`,
       `Subject: ${subject}`,
+      `Date: ${new Date().toUTCString()}`,
+      `Message-ID: <${randomBytes(12).toString("hex")}@${msgDomain}>`,
       "MIME-Version: 1.0",
       `Content-Type: multipart/alternative; boundary="${boundary}"`,
       "",
       `--${boundary}`,
       "Content-Type: text/plain; charset=utf-8",
       "",
-      text,
+      smtpDotStuff(text),
       `--${boundary}`,
       "Content-Type: text/html; charset=utf-8",
       "",
-      html,
+      smtpDotStuff(html),
       `--${boundary}--`,
       ".",
     ].join("\r\n");
     await cmd(body, [250]);
-    await cmd("QUIT", [221]);
+    await cmd("QUIT", [221]).catch(() => {});
   } finally {
+    reader.detach();
     socket.destroy();
   }
 }
 
 async function sendEmail({ to, subject, text, html }) {
-  const from = process.env.EMAIL_FROM || "Meridian Press <no-reply@meridian.press>";
+  const configuredFrom = (process.env.EMAIL_FROM || "").trim();
+  const smtpUser = (process.env.SMTP_USER || "").trim();
+  const from = configuredFrom || (smtpUser ? `Meridian Press <${smtpUser}>` : "Meridian Press <no-reply@meridian.press>");
+
   if (process.env.RESEND_API_KEY) {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
@@ -193,11 +250,11 @@ async function sendEmail({ to, subject, text, html }) {
     return { sent: true, provider: "resend" };
   }
 
-  if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
+  if (process.env.SMTP_HOST && smtpUser && process.env.SMTP_PASS) {
     await sendSmtpMail({
       host: process.env.SMTP_HOST,
-      port: Number(process.env.SMTP_PORT || 465),
-      user: process.env.SMTP_USER,
+      port: Number(process.env.SMTP_PORT || 587),
+      user: smtpUser,
       pass: process.env.SMTP_PASS,
       from,
       to,
@@ -230,24 +287,29 @@ const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_COOLDOWN_MS = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
 
-async function sendOtpEmail({ to, name, otp }) {
-  const subject = "Verify your Meridian Press email address";
-  const text = `Hi ${name},\n\nYour Meridian Press verification code is: ${otp}\n\nThis code expires in 10 minutes. If you did not create an account, you can ignore this email.`;
+async function sendOtpEmail({ to, name, otp, purpose = "verify" }) {
+  const isReset = purpose === "reset";
+  const subject = isReset
+    ? "Your Meridian Press password reset OTP"
+    : "Verify your Meridian Press email address";
+  const text = isReset
+    ? `Hi ${name},\n\nYour Meridian Press password reset code is: ${otp}\n\nThis code expires in 10 minutes. If you did not request a password reset, you can safely ignore this email.`
+    : `Hi ${name},\n\nYour Meridian Press verification code is: ${otp}\n\nThis code expires in 10 minutes. If you did not create an account, you can ignore this email.`;
   const html = `<div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;color:#0f172a">
-    <h2 style="margin:0 0 12px">Verify your email</h2>
+    <h2 style="margin:0 0 12px">${isReset ? "Reset your password" : "Verify your email"}</h2>
     <p>Hi ${name},</p>
-    <p>Enter this 6-digit verification code to activate your Meridian Press writer account:</p>
+    <p>${isReset ? "Enter this 6-digit code to reset your Meridian Press password:" : "Enter this 6-digit verification code to activate your Meridian Press writer account:"}</p>
     <p style="margin:24px 0;font-size:32px;font-weight:700;letter-spacing:0.2em;color:#1d4ed8">${otp}</p>
     <p style="font-size:13px;color:#475569">This code expires in <strong>10 minutes</strong>.</p>
-    <p style="font-size:12px;color:#64748b">If you did not create an account, you can safely ignore this email.</p>
+    <p style="font-size:12px;color:#64748b">If you did not request this, you can safely ignore this email.</p>
   </div>`;
   return sendEmail({ to, subject, text, html });
 }
 
-async function issueEmailOtp(user) {
+async function issueEmailOtp(user, purpose = "verify") {
   const { emailOtps } = await getCollections();
   await emailOtps.updateMany(
-    { userId: user.id, verifiedAt: null },
+    { userId: user.id, purpose, verifiedAt: null },
     { $set: { expiresAt: new Date(0) } },
   );
   const otp = String(randomInt(100000, 1000000));
@@ -255,7 +317,8 @@ async function issueEmailOtp(user) {
   await emailOtps.insertOne({
     userId: user.id,
     email: user.email,
-    otpHash: hashToken(`${user.id}:${otp}`),
+    purpose,
+    otpHash: hashToken(`${user.id}:${purpose}:${otp}`),
     attempts: 0,
     maxAttempts: OTP_MAX_ATTEMPTS,
     expiresAt: new Date(now.getTime() + OTP_TTL_MS),
@@ -263,7 +326,7 @@ async function issueEmailOtp(user) {
     verifiedAt: null,
     createdAt: now,
   });
-  return sendOtpEmail({ to: user.email, name: user.name, otp });
+  return sendOtpEmail({ to: user.email, name: user.name, otp, purpose });
 }
 
 function isOriginAllowed(origin) {
@@ -288,7 +351,13 @@ let dbPromise = null;
 
 async function getDb() {
   if (!dbPromise) {
-    dbPromise = client.connect().then((c) => c.db());
+    dbPromise = client.connect().then((c) => {
+      const db = c.db();
+      if (db.databaseName === "test") {
+        console.warn("[db] Connected to default 'test' database. Ensure MONGODB_URI includes '/blog_db' for persistent data.");
+      }
+      return db;
+    });
   }
   return dbPromise;
 }
@@ -305,6 +374,8 @@ async function getCollections() {
     comments: db.collection("comments"),
     messages: db.collection("messages"),
     media: db.collection("media"),
+    mediaBlobs: db.collection("media_blobs"),
+    notifications: db.collection("notifications"),
     subscribers: db.collection("subscribers"),
     settings: db.collection("settings"),
     pages: db.collection("pages"),
@@ -313,6 +384,49 @@ async function getCollections() {
     passwordResets: db.collection("password_resets"),
     emailOtps: db.collection("email_otps"),
   };
+}
+
+async function saveUploadedWebp(fileName, webpBuffer, contentType = "image/webp") {
+  const { mediaBlobs } = await getCollections();
+  await mediaBlobs.updateOne(
+    { fileName },
+    {
+      $set: {
+        fileName,
+        contentType,
+        data: new Binary(webpBuffer),
+        size: webpBuffer.length,
+        updatedAt: new Date(),
+      },
+    },
+    { upsert: true },
+  );
+  try {
+    await mkdir(path.join(BACKEND_DIR, "uploads"), { recursive: true });
+    await writeFile(path.join(BACKEND_DIR, "uploads", fileName), webpBuffer);
+  } catch {
+    // Ephemeral disk write failure is safe because MongoDB media_blobs is the source of truth.
+  }
+}
+
+async function recordNotification({ audience = "admin", userId = null, type = "info", title, description = "", href = "/", tone = "blue" }) {
+  try {
+    const { notifications } = await getCollections();
+    const id = `evt-${Date.now()}-${randomBytes(4).toString("hex")}`;
+    await notifications.insertOne({
+      id,
+      audience,
+      userId,
+      type,
+      title: String(title ?? "").slice(0, 200),
+      description: String(description ?? "").slice(0, 400),
+      href,
+      tone,
+      createdAt: new Date(),
+    });
+  } catch (err) {
+    console.error("[notifications] Failed to save event:", err.message);
+  }
 }
 
 async function getNextSequence(name) {
@@ -459,7 +573,14 @@ function markdownToBlocks(markdown) {
     const ulMatch = line.match(/^(\s*)[-*]\s+(.*)$/);
     const olMatch = line.match(/^(\s*)\d+\.\s+(.*)$/);
     const imageMatch = trimmed.match(/^!\[(.*?)\]\((.*?)(?:\s+"(.*?)")?\)$/);
-    if (trimmed === "[AD]") {
+    if (/^<p align="(left|center|right|justify)">([\s\S]*?)<\/p>$/i.test(trimmed)) {
+      flushParagraph();
+      flushList();
+      const alignMatch = trimmed.match(/^<p align="(left|center|right|justify)">([\s\S]*?)<\/p>$/i);
+      if (alignMatch) {
+        blocks.push({ type: "p", text: alignMatch[2].trim(), align: alignMatch[1].toLowerCase() });
+      }
+    } else if (trimmed === "[AD]") {
       flushParagraph();
       flushList();
       blocks.push({ type: "ad" });
@@ -842,6 +963,7 @@ async function loadCatalog() {
     pageRows,
     settingRows,
     commentRows,
+    notificationRows,
   ] = await Promise.all([
     cols.users.find({}).sort({ id: 1 }).toArray(),
     cols.categories.find({}).sort({ id: 1 }).toArray(),
@@ -853,6 +975,7 @@ async function loadCatalog() {
     cols.pages.find({}).toArray(),
     cols.settings.find({}).toArray(),
     cols.comments.find({ status: "approved" }).sort({ createdAt: -1 }).toArray(),
+    cols.notifications.find({}).sort({ createdAt: -1 }).limit(80).toArray(),
   ]);
 
   const categoryMap = new Map(
@@ -966,6 +1089,7 @@ async function loadCatalog() {
       id: row.id,
       name: row.name,
       email: row.email,
+      phone: row.phone ?? null,
       subject: row.subject,
       body: row.body,
       read: Boolean(row.read),
@@ -979,6 +1103,17 @@ async function loadCatalog() {
       updatedAt: toIso(row.updatedAt),
     })),
     settings: Object.fromEntries(settingRows.map((row) => [row.key, row.value])),
+    notifications: notificationRows.map((row) => ({
+      id: row.id,
+      audience: row.audience ?? "admin",
+      userId: row.userId ?? null,
+      type: row.type ?? "info",
+      title: row.title,
+      description: row.description ?? "",
+      href: row.href ?? "/",
+      tone: row.tone ?? "blue",
+      createdAt: toIso(row.createdAt),
+    })),
   };
 }
 
@@ -1038,6 +1173,10 @@ app.use((_req, res, next) => {
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
   res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self'; img-src 'self' data: https: blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; script-src 'self' 'unsafe-inline' https://pagead2.googlesyndication.com https://www.googletagmanager.com; connect-src 'self' https://newsblog-backend-ulss.onrender.com https://pagead2.googlesyndication.com; frame-src 'self' https://googleads.g.doubleclick.net; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+  );
   if (IS_PROD) {
     res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   }
@@ -1067,10 +1206,10 @@ app.use((req, res, next) => {
   next();
 });
 
-// CSRF enforcement on state-changing API routes (except stateless /api/translate)
+// CSRF enforcement on state-changing API routes (except stateless /api/translate and /api/views)
 app.use("/api", (req, res, next) => {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
-  if (req.path === "/translate") return next();
+  if (req.path === "/translate" || req.path === "/views") return next();
 
   const origin = req.get("origin");
   if (origin && !isOriginAllowed(origin)) {
@@ -1091,14 +1230,84 @@ app.get("/api/csrf", (req, res) => {
   res.json({ csrfToken: req.csrfToken });
 });
 
-const authRateLimit = createRateLimiter({
+const loginIpLimit = createRateLimiter({
   windowMs: 15 * 60 * 1000,
-  max: 15,
-  message: "Too many authentication attempts. Please wait a few minutes and try again.",
+  max: 10,
+  message: "Too many login attempts from this network. Please wait 15 minutes and try again.",
 });
+const signupIpLimit = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: "Too many signup attempts. Please wait 15 minutes before trying again.",
+});
+const otpIpLimit = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 8,
+  message: "Too many OTP attempts. Please wait 15 minutes and try again.",
+});
+const otpSendIpLimit = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: "Too many OTP requests. Please wait 15 minutes before trying again.",
+});
+const loginFailedByEmail = new Map();
+const LOGIN_EMAIL_MAX_FAILS = 5;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
+
+function checkLoginEmailLock(email) {
+  const rec = loginFailedByEmail.get(email);
+  if (!rec) return null;
+  if (rec.resetAt <= Date.now()) {
+    loginFailedByEmail.delete(email);
+    return null;
+  }
+  if (rec.count >= LOGIN_EMAIL_MAX_FAILS) {
+    return Math.max(1, Math.ceil((rec.resetAt - Date.now()) / 1000));
+  }
+  return null;
+}
+
+function recordLoginFailure(email) {
+  const now = Date.now();
+  const rec = loginFailedByEmail.get(email);
+  if (!rec || rec.resetAt <= now) {
+    loginFailedByEmail.set(email, { count: 1, resetAt: now + LOGIN_LOCK_MS });
+  } else {
+    rec.count += 1;
+  }
+}
+
+const otpFailedByEmail = new Map();
+const OTP_EMAIL_MAX_FAILS = 5;
+const OTP_LOCK_MS = 15 * 60 * 1000;
+
+function checkOtpEmailLock(email) {
+  const rec = otpFailedByEmail.get(email);
+  if (!rec) return null;
+  if (rec.resetAt <= Date.now()) {
+    otpFailedByEmail.delete(email);
+    return null;
+  }
+  if (rec.count >= OTP_EMAIL_MAX_FAILS) {
+    return Math.max(1, Math.ceil((rec.resetAt - Date.now()) / 1000));
+  }
+  return null;
+}
+
+function recordOtpFailure(email) {
+  const now = Date.now();
+  const rec = otpFailedByEmail.get(email);
+  if (!rec || rec.resetAt <= now) {
+    otpFailedByEmail.set(email, { count: 1, resetAt: now + OTP_LOCK_MS });
+    return 1;
+  }
+  rec.count += 1;
+  return rec.count;
+}
+
 const publicFormRateLimit = createRateLimiter({
   windowMs: 10 * 60 * 1000,
-  max: 12,
+  max: 5,
   message: "Too many submissions. Please wait a few minutes before trying again.",
 });
 const translateRateLimit = createRateLimiter({
@@ -1106,8 +1315,59 @@ const translateRateLimit = createRateLimiter({
   max: 90,
   message: "Translation rate limit reached. Please wait a moment.",
 });
+const viewsRateLimit = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 120,
+  message: "Too many view events.",
+});
 
-app.use("/uploads", express.static(path.join(BACKEND_DIR, "uploads"), { maxAge: "7d" }));
+app.post("/api/views", viewsRateLimit, async (req, res) => {
+  try {
+    const slug = String(req.body?.slug ?? "").trim();
+    if (!slug) return res.status(400).json({ error: "Slug is required." });
+    const { posts } = await getCollections();
+    const result = await posts.findOneAndUpdate(
+      { slug, status: "published" },
+      { $inc: { views: 1 } },
+      { returnDocument: "after", projection: { _id: 0, views: 1 } },
+    );
+    if (!result) return res.status(404).json({ error: "Article not found." });
+    return res.json({ views: result.views ?? 0 });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+app.get("/uploads/:fileName", async (req, res) => {
+  const rawName = String(req.params.fileName ?? "");
+  const fileName = path.basename(rawName);
+  if (!fileName || fileName !== rawName || fileName.includes("..")) {
+    return res.status(400).end();
+  }
+  const diskPath = path.join(BACKEND_DIR, "uploads", fileName);
+  if (existsSync(diskPath)) {
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    return res.sendFile(diskPath);
+  }
+  try {
+    const { mediaBlobs } = await getCollections();
+    const blob = await mediaBlobs.findOne({ fileName });
+    if (!blob?.data) return res.status(404).send("Image not found.");
+    const buffer = blob.data.buffer
+      ? Buffer.from(blob.data.buffer, blob.data.offset || 0, blob.data.length || blob.data.byteLength)
+      : Buffer.from(blob.data);
+    res.setHeader("Content-Type", blob.contentType || "image/webp");
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    // Re-warm local disk cache asynchronously
+    mkdir(path.join(BACKEND_DIR, "uploads"), { recursive: true })
+      .then(() => writeFile(diskPath, buffer))
+      .catch(() => {});
+    return res.end(buffer);
+  } catch (error) {
+    console.error("[uploads] Failed to read blob:", error.message);
+    return res.status(500).end();
+  }
+});
 
 const translationMemoryCache = new Map();
 
@@ -1355,12 +1615,19 @@ function sanitizeCatalogForUser(catalog, user) {
     ),
   );
 
+  const safeNotifications = (catalog.notifications ?? []).filter(
+    (n) =>
+      n.audience === "all" ||
+      (user && n.audience === "writer" && n.userId === user.id),
+  );
+
   return {
     ...catalog,
     users: safeUsers,
     posts: safePosts,
     media: safeMedia,
     messages: [],
+    notifications: safeNotifications,
     settings: safeSettings,
   };
 }
@@ -1380,7 +1647,7 @@ app.get("/api/catalog", async (req, res) => {
     } else if (rawCookie) {
       res.clearCookie(SESSION_COOKIE, {
         path: "/",
-        sameSite: IS_PROD ? "none" : "lax",
+        sameSite: "lax",
         secure: IS_PROD,
       });
     }
@@ -1397,7 +1664,7 @@ async function getSessionUser(req, res = null) {
     if (rawCookie && res) {
       res.clearCookie(SESSION_COOKIE, {
         path: "/",
-        sameSite: IS_PROD ? "none" : "lax",
+        sameSite: "lax",
         secure: IS_PROD,
       });
     }
@@ -1412,7 +1679,7 @@ async function getSessionUser(req, res = null) {
     if (res) {
       res.clearCookie(SESSION_COOKIE, {
         path: "/",
-        sameSite: IS_PROD ? "none" : "lax",
+        sameSite: "lax",
         secure: IS_PROD,
       });
     }
@@ -1424,14 +1691,25 @@ async function getSessionUser(req, res = null) {
   return row;
 }
 
-app.post("/api/auth/:action", authRateLimit, async (req, res) => {
+app.post("/api/auth/:action", async (req, res, next) => {
+  const { action } = req.params;
+  if (action === "login") return loginIpLimit(req, res, next);
+  if (action === "signup") return signupIpLimit(req, res, next);
+  if (action === "verify-otp" || action === "reset-password-otp" || action === "reset-password") {
+    return otpIpLimit(req, res, next);
+  }
+  if (action === "resend-otp" || action === "forgot-password") {
+    return otpSendIpLimit(req, res, next);
+  }
+  return next();
+}, async (req, res) => {
   const { action } = req.params;
   const body = req.body || {};
 
   if (action === "logout") {
     res.clearCookie(SESSION_COOKIE, {
       path: "/",
-      sameSite: IS_PROD ? "none" : "lax",
+      sameSite: "lax",
       secure: IS_PROD,
     });
     return res.json({ ok: true });
@@ -1443,14 +1721,23 @@ app.post("/api/auth/:action", authRateLimit, async (req, res) => {
     if (!email || !password) {
       return res.status(400).json({ error: "Enter your email and password." });
     }
+    const lockedSec = checkLoginEmailLock(email);
+    if (lockedSec) {
+      res.setHeader("Retry-After", String(lockedSec));
+      return res.status(429).json({
+        error: `Too many failed login attempts for this account. Try again in ${Math.ceil(lockedSec / 60)} minute(s).`,
+      });
+    }
     const { users } = await getCollections();
     const row = await users.findOne({ email }, { projection: { id: 1, passwordHash: 1 } });
     if (!row || row.passwordHash !== hashPassword(password)) {
+      recordLoginFailure(email);
       return res.status(401).json({ error: "Those details do not match an active account." });
     }
     const catalog = await loadCatalog();
     const user = catalog.users.find((u) => u.id === row.id);
     if (!user || user.status !== "active") {
+      recordLoginFailure(email);
       return res.status(401).json({ error: "Those details do not match an active account." });
     }
     if (body.panel === "admin" && user.role !== "admin") {
@@ -1463,7 +1750,16 @@ app.post("/api/auth/:action", authRateLimit, async (req, res) => {
         error: "This is an administrator account. Please sign in through Admin Login.",
       });
     }
+    loginFailedByEmail.delete(email);
     res.cookie(SESSION_COOKIE, createSessionToken(user.id), sessionCookieOptions());
+    void recordNotification({
+      audience: "admin",
+      type: "login",
+      title: `User signed in: ${user.name}`,
+      description: `${user.email} (${user.role}) logged in.`,
+      href: "/admin/users",
+      tone: "blue",
+    });
     return res.json({ user, message: `Welcome back, ${user.name.split(" ")[0]}.` });
   }
 
@@ -1472,7 +1768,33 @@ app.post("/api/auth/:action", authRateLimit, async (req, res) => {
     const email = String(body.email ?? "").trim().toLowerCase();
     const password = String(body.password ?? "");
     if (name.length < 2) return res.status(400).json({ error: "Please enter your full name." });
-    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Please enter a valid email address." });
+    if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Email address not found. Please enter a valid email and try again." });
+    const emailDomain = email.split("@")[1]?.toLowerCase() ?? "";
+    if (emailDomain) {
+      let domainValid = true;
+      try {
+        const mx = await dns.resolveMx(emailDomain);
+        if (!mx || mx.length === 0) domainValid = false;
+      } catch (err) {
+        if (err && ["ENOTFOUND", "ENODATA", "EBADNAME"].includes(err.code)) {
+          domainValid = false;
+        } else {
+          // Fallback to OS resolver (fixes c-ares ECONNREFUSED on Windows/corporate DNS)
+          try {
+            await dns.lookup(emailDomain);
+          } catch (lookupErr) {
+            if (lookupErr && ["ENOTFOUND", "EAI_NONAME", "EBADNAME", "ENODATA"].includes(lookupErr.code)) {
+              domainValid = false;
+            }
+          }
+        }
+      }
+      if (!domainValid) {
+        return res.status(400).json({
+          error: "Email address not found. Please check your email and enter it again.",
+        });
+      }
+    }
     if (password.length < 8) return res.status(400).json({ error: "Use at least 8 characters for your password." });
 
     const { users } = await getCollections();
@@ -1491,9 +1813,8 @@ app.post("/api/auth/:action", authRateLimit, async (req, res) => {
             .resize(400, 400, { fit: "cover" })
             .webp({ quality: 82 })
             .toBuffer();
-          await mkdir(path.join(BACKEND_DIR, "uploads"), { recursive: true });
           const fileName = `avatar-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.webp`;
-          await writeFile(path.join(BACKEND_DIR, "uploads", fileName), webp);
+          await saveUploadedWebp(fileName, webp);
           avatarUrl = `/uploads/${fileName}`;
         } catch {
           return res.status(400).json({ error: "Profile image could not be processed." });
@@ -1527,7 +1848,15 @@ app.post("/api/auth/:action", authRateLimit, async (req, res) => {
       createdAt: new Date(),
     };
     await users.insertOne(newUser);
-    const mailResult = await issueEmailOtp(newUser).catch((err) => {
+    void recordNotification({
+      audience: "admin",
+      type: "signup",
+      title: `New writer registered: ${name}`,
+      description: `${email} created a writer account and awaits email verification.`,
+      href: "/admin/users",
+      tone: "emerald",
+    });
+    const mailResult = await issueEmailOtp(newUser, "verify").catch((err) => {
       console.error("[otp] Failed to send verification email:", err.message);
       return { sent: false };
     });
@@ -1538,7 +1867,7 @@ app.post("/api/auth/:action", authRateLimit, async (req, res) => {
       email,
       emailSent: Boolean(mailResult?.sent),
       message: mailResult?.sent
-        ? "Account created! We sent a 6-digit verification code to your email."
+        ? "Account created! We sent a 6-digit verification code to your email. Please check your Inbox and Spam/Junk folder."
         : "Account created! Please verify your email address to unlock your dashboard.",
     });
   }
@@ -1549,6 +1878,13 @@ app.post("/api/auth/:action", authRateLimit, async (req, res) => {
     if (!EMAIL_RE.test(email) || !/^\d{6}$/.test(otp)) {
       return res.status(400).json({ error: "Enter a valid 6-digit verification code." });
     }
+    const otpLockedSec = checkOtpEmailLock(email);
+    if (otpLockedSec) {
+      res.setHeader("Retry-After", String(otpLockedSec));
+      return res.status(429).json({
+        error: `Too many incorrect verification attempts. Please wait ${Math.ceil(otpLockedSec / 60)} minute(s) and try again.`,
+      });
+    }
     const { users, emailOtps } = await getCollections();
     const user = await users.findOne({ email }, { projection: { id: 1, emailVerified: 1 } });
     if (!user) return res.status(404).json({ error: "Account not found." });
@@ -1556,30 +1892,49 @@ app.post("/api/auth/:action", authRateLimit, async (req, res) => {
       return res.json({ ok: true, message: "Your email is already verified." });
     }
     const record = await emailOtps.findOne(
-      { userId: user.id, verifiedAt: null },
+      { userId: user.id, verifiedAt: null, $or: [{ purpose: "verify" }, { purpose: { $exists: false } }] },
       { sort: { createdAt: -1 } },
     );
     if (!record || new Date(record.expiresAt).getTime() < Date.now()) {
       return res.status(400).json({ error: "Verification code expired. Please request a new code." });
     }
     if ((record.attempts ?? 0) >= (record.maxAttempts ?? OTP_MAX_ATTEMPTS)) {
-      return res.status(429).json({ error: "Too many incorrect attempts. Please resend a new verification code." });
+      return res.status(429).json({ error: "Too many incorrect attempts. Please request a new verification code." });
     }
-    const expectedHash = hashToken(`${user.id}:${otp}`);
+    const expectedHash = record.purpose
+      ? hashToken(`${user.id}:verify:${otp}`)
+      : hashToken(`${user.id}:${otp}`);
     if (expectedHash !== record.otpHash) {
       const nextAttempts = (record.attempts ?? 0) + 1;
-      await emailOtps.updateOne({ _id: record._id }, { $set: { attempts: nextAttempts } });
-      const remaining = Math.max(0, (record.maxAttempts ?? OTP_MAX_ATTEMPTS) - nextAttempts);
+      const emailFails = recordOtpFailure(email);
+      const maxAtt = record.maxAttempts ?? OTP_MAX_ATTEMPTS;
+      await emailOtps.updateOne(
+        { _id: record._id },
+        { $set: nextAttempts >= maxAtt ? { attempts: nextAttempts, expiresAt: new Date(0) } : { attempts: nextAttempts } },
+      );
+      if (emailFails >= OTP_EMAIL_MAX_FAILS || nextAttempts >= maxAtt) {
+        return res.status(429).json({
+          error: "Too many incorrect attempts. Verification has been temporarily locked. Please wait before trying again.",
+        });
+      }
+      const remaining = Math.max(0, Math.min(maxAtt - nextAttempts, OTP_EMAIL_MAX_FAILS - emailFails));
       return res.status(400).json({
-        error: remaining > 0
-          ? `Incorrect code. ${remaining} attempt(s) remaining.`
-          : "Too many incorrect attempts. Please resend a new verification code.",
+        error: `Incorrect code. ${remaining} attempt(s) remaining.`,
       });
     }
+    otpFailedByEmail.delete(email);
     await Promise.all([
       emailOtps.updateOne({ _id: record._id }, { $set: { verifiedAt: new Date() } }),
       users.updateOne({ id: user.id }, { $set: { emailVerified: true } }),
     ]);
+    void recordNotification({
+      audience: "admin",
+      type: "verified",
+      title: `Writer verified email: ${email}`,
+      description: "Their writer account is now verified and unlocked for publishing.",
+      href: "/admin/users",
+      tone: "emerald",
+    });
     res.cookie(SESSION_COOKIE, createSessionToken(user.id), sessionCookieOptions());
     return res.json({ ok: true, message: "Email verified! Welcome to your writer dashboard." });
   }
@@ -1614,54 +1969,137 @@ app.post("/api/auth/:action", authRateLimit, async (req, res) => {
     }
     const mailResult = await issueEmailOtp(user).catch((err) => {
       console.error("[otp] Failed to resend verification email:", err.message);
-      return { sent: false };
+      return { sent: false, error: err.message };
     });
     return res.json({
       ok: true,
       emailSent: Boolean(mailResult?.sent),
       cooldownSeconds: 60,
       message: mailResult?.sent
-        ? "A new 6-digit verification code has been sent to your email."
-        : "A new verification code was generated. Configure RESEND_API_KEY or SMTP_* to deliver emails.",
+        ? "A new 6-digit verification code has been sent to your email. Please check your Inbox and Spam/Junk folder."
+        : "Unable to send the verification email right now. Please try again later.",
     });
   }
 
   if (action === "forgot-password") {
     const email = String(body.email ?? "").trim().toLowerCase();
-    const genericMsg = "If an active account matches that email, we sent a password reset link.";
+    const genericMsg = "If an active account matches that email, we sent a 6-digit password reset OTP. Please check your Inbox and Spam/Junk folder.";
     if (!EMAIL_RE.test(email)) {
       return res.status(400).json({ error: "Please enter a valid email address." });
     }
     try {
-      const { users, passwordResets } = await getCollections();
+      const { users, emailOtps } = await getCollections();
       const user = await users.findOne(
         { email, status: "active" },
         { projection: { id: 1, name: 1, email: 1 } },
       );
+      let emailSent = true;
       if (user) {
-        await passwordResets.updateMany(
-          { userId: user.id, usedAt: null },
-          { $set: { usedAt: new Date() } },
+        const latest = await emailOtps.findOne(
+          { userId: user.id, purpose: "reset", verifiedAt: null },
+          { sort: { createdAt: -1 } },
         );
-        const rawToken = generateToken();
-        const tokenHash = hashToken(rawToken);
-        await passwordResets.insertOne({
-          userId: user.id,
-          tokenHash,
-          expiresAt: new Date(Date.now() + RESET_TTL_MS),
-          usedAt: null,
-          createdAt: new Date(),
+        if (latest?.lastSentAt) {
+          const elapsed = Date.now() - new Date(latest.lastSentAt).getTime();
+          if (elapsed < OTP_COOLDOWN_MS) {
+            const retryAfter = Math.ceil((OTP_COOLDOWN_MS - elapsed) / 1000);
+            res.setHeader("Retry-After", String(retryAfter));
+            return res.status(429).json({
+              error: `Please wait ${retryAfter}s before requesting another reset OTP.`,
+              retryAfter,
+            });
+          }
+        }
+        const mailResult = await issueEmailOtp(user, "reset").catch((err) => {
+          console.error("[password-reset] Failed to send OTP email:", err.message);
+          return { sent: false, error: err.message };
         });
-        const baseUrl = getAppBaseUrl(req);
-        const resetUrl = `${baseUrl}/reset-password?token=${encodeURIComponent(rawToken)}`;
-        await sendPasswordResetEmail({ to: user.email, name: user.name, resetUrl }).catch((err) => {
-          console.error("[password-reset] Failed to send email:", err.message);
-        });
+        emailSent = Boolean(mailResult?.sent);
       }
-      return res.json({ message: genericMsg });
+      return res.json({
+        ok: true,
+        emailSent,
+        cooldownSeconds: 60,
+        message: emailSent
+          ? genericMsg
+          : "Unable to send the reset code right now. Please try again later.",
+      });
     } catch (error) {
       console.error("[forgot-password]", error.message);
       return res.status(500).json({ error: "Could not process reset request. Please try again." });
+    }
+  }
+
+  if (action === "reset-password-otp") {
+    const email = String(body.email ?? "").trim().toLowerCase();
+    const otp = String(body.otp ?? "").trim();
+    const password = String(body.password ?? "");
+    if (!EMAIL_RE.test(email) || !/^\d{6}$/.test(otp)) {
+      return res.status(400).json({ error: "Enter a valid email and 6-digit OTP code." });
+    }
+    if (password.length < 8) {
+      return res.status(400).json({ error: "Use at least 8 characters for your new password." });
+    }
+    try {
+      const otpLockedSec = checkOtpEmailLock(email);
+      if (otpLockedSec) {
+        res.setHeader("Retry-After", String(otpLockedSec));
+        return res.status(429).json({
+          error: `Too many incorrect OTP attempts. Please wait ${Math.ceil(otpLockedSec / 60)} minute(s) and try again.`,
+        });
+      }
+      const { users, emailOtps } = await getCollections();
+      const user = await users.findOne(
+        { email, status: "active" },
+        { projection: { id: 1, name: 1, email: 1 } },
+      );
+      if (!user) return res.status(400).json({ error: "Invalid email or OTP code." });
+
+      const record = await emailOtps.findOne(
+        { userId: user.id, purpose: "reset", verifiedAt: null },
+        { sort: { createdAt: -1 } },
+      );
+      if (!record || new Date(record.expiresAt).getTime() < Date.now()) {
+        return res.status(400).json({ error: "Reset OTP expired. Please request a new code." });
+      }
+      if ((record.attempts ?? 0) >= (record.maxAttempts ?? OTP_MAX_ATTEMPTS)) {
+        return res.status(429).json({ error: "Too many incorrect attempts. Please request a new OTP." });
+      }
+      const expectedHash = hashToken(`${user.id}:reset:${otp}`);
+      if (expectedHash !== record.otpHash) {
+        const nextAttempts = (record.attempts ?? 0) + 1;
+        const emailFails = recordOtpFailure(email);
+        const maxAtt = record.maxAttempts ?? OTP_MAX_ATTEMPTS;
+        await emailOtps.updateOne(
+          { _id: record._id },
+          { $set: nextAttempts >= maxAtt ? { attempts: nextAttempts, expiresAt: new Date(0) } : { attempts: nextAttempts } },
+        );
+        if (emailFails >= OTP_EMAIL_MAX_FAILS || nextAttempts >= maxAtt) {
+          return res.status(429).json({
+            error: "Too many incorrect OTP attempts. Password reset has been temporarily locked. Please try again later.",
+          });
+        }
+        const remaining = Math.max(0, Math.min(maxAtt - nextAttempts, OTP_EMAIL_MAX_FAILS - emailFails));
+        return res.status(400).json({
+          error: `Incorrect OTP. ${remaining} attempt(s) remaining.`,
+        });
+      }
+      otpFailedByEmail.delete(email);
+
+      await Promise.all([
+        emailOtps.updateOne({ _id: record._id }, { $set: { verifiedAt: new Date() } }),
+        users.updateOne({ id: user.id }, { $set: { passwordHash: hashPassword(password) } }),
+      ]);
+      loginFailedByEmail.delete(email);
+      res.clearCookie(SESSION_COOKIE, {
+        path: "/",
+        sameSite: "lax",
+        secure: IS_PROD,
+      });
+      return res.json({ ok: true, message: "Your password has been updated. You can now sign in." });
+    } catch (error) {
+      console.error("[reset-password-otp]", error.message);
+      return res.status(500).json({ error: "Could not reset password. Please try again." });
     }
   }
 
@@ -1704,6 +2142,11 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
   const cols = await getCollections();
   const clean = (v, max) => String(v ?? "").trim().slice(0, max);
 
+  // Honeypot anti-spam check for all public forms
+  if (String(body.website_url ?? "").trim() !== "") {
+    return res.status(400).json({ error: "Submission rejected." });
+  }
+
   if (action === "newsletter") {
     const email = clean(body.email, 200).toLowerCase();
     if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Enter a valid email address." });
@@ -1722,15 +2165,49 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
   if (action === "message") {
     const name = clean(body.name, 120);
     const email = clean(body.email, 200).toLowerCase();
+    const phone = clean(body.phone, 40);
+    const phoneDigits = phone.replace(/\D/g, "");
     const subject = clean(body.subject, 200);
     const message = clean(body.body, 4000);
     if (name.length < 2) return res.status(400).json({ error: "Please tell us your name." });
     if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Enter a valid email address." });
+    if (phoneDigits.length < 7 || phoneDigits.length > 15) {
+      return res.status(400).json({ error: "Enter a valid contact number (7–15 digits)." });
+    }
     if (subject.length < 3 || message.length < 10) {
       return res.status(400).json({ error: "Add a subject and a message of at least 10 characters." });
     }
     const id = await getNextSequence("messages");
-    await cols.messages.insertOne({ id, name, email, subject, body: message, read: false, createdAt: new Date() });
+    const createdAt = new Date();
+    await cols.messages.insertOne({ id, name, email, phone, subject, body: message, read: false, createdAt });
+    void recordNotification({
+      audience: "admin",
+      type: "message",
+      title: `New message: ${subject}`,
+      description: `From ${name} (${email}${phone ? ` · ${phone}` : ""}).`,
+      href: "/admin/messages",
+      tone: "blue",
+    });
+
+    const sheetWebhook = (process.env.GOOGLE_SHEET_WEBHOOK_URL || "").trim();
+    if (sheetWebhook) {
+      fetch(sheetWebhook, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id,
+          name,
+          email,
+          phone,
+          subject,
+          message,
+          createdAt: createdAt.toISOString(),
+        }),
+      }).catch((err) => {
+        console.error("[sheets] Failed to sync contact message to Google Sheet:", err.message);
+      });
+    }
+
     return res.json({ message: "Thanks — your message is with the editorial desk. We reply within two working days." });
   }
 
@@ -1739,7 +2216,10 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
     const name = clean(body.name, 120);
     const email = clean(body.email, 200).toLowerCase();
     const text = clean(body.body, 2000);
-    const postRow = await cols.posts.findOne({ slug: postSlug }, { projection: { id: 1 } });
+    const postRow = await cols.posts.findOne(
+      { slug: postSlug },
+      { projection: { id: 1, title: 1, slug: 1, authorId: 1 } },
+    );
     if (!postRow) return res.status(404).json({ error: "That article could not be found." });
     if (name.length < 2 || !EMAIL_RE.test(email) || text.length < 3) {
       return res.status(400).json({ error: "Add your name, a valid email and a comment." });
@@ -1753,6 +2233,25 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
       body: text,
       status: "pending",
       createdAt: new Date(),
+    });
+    if (postRow.authorId) {
+      void recordNotification({
+        audience: "writer",
+        userId: postRow.authorId,
+        type: "comment",
+        title: `New comment on: ${postRow.title}`,
+        description: `${name} commented: "${text.slice(0, 120)}${text.length > 120 ? "…" : ""}"`,
+        href: `/blog/${postRow.slug}`,
+        tone: "blue",
+      });
+    }
+    void recordNotification({
+      audience: "admin",
+      type: "comment",
+      title: `New comment awaiting moderation`,
+      description: `${name} commented on "${postRow.title}".`,
+      href: `/blog/${postRow.slug}`,
+      tone: "amber",
     });
     return res.json({ message: "Thanks — your comment is awaiting moderation and will appear shortly." });
   }
@@ -1811,9 +2310,9 @@ app.post("/api/admin/:resource", async (req, res) => {
       const rawTags = Array.isArray(body.tags)
         ? body.tags.map((t) => String(t ?? "").trim()).filter((t) => t.length >= 2)
         : [];
-      if (rawTags.length === 0) {
+      if (body.action === "submit" && rawTags.length === 0) {
         return res.status(400).json({
-          error: "Add at least one tag (keyword for search) — tags are required.",
+          error: "Add at least one tag (keyword for search) — tags are required to submit for review.",
         });
       }
       const content = markdownToBlocks(String(body.content ?? body.body ?? ""));
@@ -1850,6 +2349,16 @@ app.post("/api/admin/:resource", async (req, res) => {
         if (tagIds.length) {
           await cols.postTags.insertMany(tagIds.map((tagId) => ({ postId: id, tagId })));
         }
+      }
+      if (body.action === "submit") {
+        void recordNotification({
+          audience: "admin",
+          type: "post-submitted",
+          title: `New blog uploaded: ${title}`,
+          description: `Submitted by ${sessionUser.name} for review.`,
+          href: "/admin/posts",
+          tone: "amber",
+        });
       }
       return res.status(201).json({
         post: { id, slug },
@@ -1925,9 +2434,8 @@ app.post("/api/admin/:resource", async (req, res) => {
             .resize({ width: 1600, withoutEnlargement: true })
             .webp({ quality: 82 })
             .toBuffer();
-          await mkdir(path.join(BACKEND_DIR, "uploads"), { recursive: true });
           const fileName = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}.webp`;
-          await writeFile(path.join(BACKEND_DIR, "uploads", fileName), webp);
+          await saveUploadedWebp(fileName, webp);
           url = `/uploads/${fileName}`;
           width = metadata.width ?? width;
           height = metadata.height ?? height;
@@ -1992,15 +2500,49 @@ app.patch("/api/admin/:resource", async (req, res) => {
       }
       if (action === "approve") {
         await cols.posts.updateOne({ id: numericId }, { $set: { status: "published", publishedAt: new Date(), updatedAt: new Date(), feedback: null } });
+        void recordNotification({
+          audience: "writer",
+          userId: current.authorId,
+          type: "post-approved",
+          title: `Article published: ${current.title}`,
+          description: "Your article has been approved and is now live.",
+          href: `/blog/${current.slug}`,
+          tone: "emerald",
+        });
+        void recordNotification({
+          audience: "all",
+          type: "new-blog",
+          title: `New blog: ${current.title}`,
+          description: current.excerpt ? String(current.excerpt).slice(0, 160) : "A new article is now live on Meridian Press.",
+          href: `/blog/${current.slug}`,
+          tone: "emerald",
+        });
         return res.json({ message: "Post approved and published." });
       }
       if (action === "reject") {
         const feedback = String(body.feedback ?? "").trim() || "Please revise the article and resubmit.";
         await cols.posts.updateOne({ id: numericId }, { $set: { status: "rejected", feedback, updatedAt: new Date() } });
+        void recordNotification({
+          audience: "writer",
+          userId: current.authorId,
+          type: "post-rejected",
+          title: `Changes requested: ${current.title}`,
+          description: feedback,
+          href: `/writer/editor?post=${numericId}`,
+          tone: "red",
+        });
         return res.json({ message: "Post rejected with feedback." });
       }
       if (action === "submit" && body.title === undefined && body.content === undefined) {
         await cols.posts.updateOne({ id: numericId }, { $set: { status: "pending", feedback: null, updatedAt: new Date() } });
+        void recordNotification({
+          audience: "admin",
+          type: "post-submitted",
+          title: `Blog uploaded for review: ${current.title}`,
+          description: `Submitted by ${sessionUser.name}.`,
+          href: "/admin/posts",
+          tone: "amber",
+        });
         return res.json({ message: "Submitted for review." });
       }
       if (action === "toggle-featured") {
@@ -2009,6 +2551,15 @@ app.patch("/api/admin/:resource", async (req, res) => {
       }
       if (action === "move-to-draft") {
         await cols.posts.updateOne({ id: numericId }, { $set: { status: "draft", publishedAt: null, updatedAt: new Date() } });
+        void recordNotification({
+          audience: "writer",
+          userId: current.authorId,
+          type: "post-draft",
+          title: `Moved to draft: ${current.title}`,
+          description: "An admin moved this article back to drafts.",
+          href: `/writer/editor?post=${numericId}`,
+          tone: "amber",
+        });
         return res.json({ message: "Moved back to drafts." });
       }
 
@@ -2019,9 +2570,9 @@ app.patch("/api/admin/:resource", async (req, res) => {
       const rawTags = Array.isArray(body.tags)
         ? body.tags.map((t) => String(t ?? "").trim()).filter((t) => t.length >= 2)
         : null;
-      if (rawTags !== null && rawTags.length === 0) {
+      if (action === "submit" && rawTags !== null && rawTags.length === 0) {
         return res.status(400).json({
-          error: "Add at least one tag (keyword for search) — tags are required.",
+          error: "Add at least one tag (keyword for search) — tags are required to submit for review.",
         });
       }
       const tagIds = rawTags && rawTags.length ? await ensureTags(rawTags) : null;
@@ -2055,6 +2606,16 @@ app.patch("/api/admin/:resource", async (req, res) => {
           await cols.postTags.insertMany(tagIds.map((tagId) => ({ postId: numericId, tagId })));
         }
       }
+      if (action === "submit") {
+        void recordNotification({
+          audience: "admin",
+          type: "post-submitted",
+          title: `Blog uploaded for review: ${title}`,
+          description: `Submitted by ${sessionUser.name}.`,
+          href: "/admin/posts",
+          tone: "amber",
+        });
+      }
       return res.json({ message: "Post updated." });
     }
 
@@ -2081,10 +2642,28 @@ app.patch("/api/admin/:resource", async (req, res) => {
           return res.status(400).json({ error: "Admin accounts cannot be set inactive." });
         }
         await cols.users.updateOne({ id: numericId }, { $set: { status: "inactive" } });
+        void recordNotification({
+          audience: "writer",
+          userId: numericId,
+          type: "account",
+          title: "Account set to inactive",
+          description: "Your writer account was set to inactive by an administrator.",
+          href: "/writer/login",
+          tone: "red",
+        });
         return res.json({ message: "Writer set to inactive." });
       }
       if (action === "activate" || action === "approve") {
         await cols.users.updateOne({ id: numericId }, { $set: { status: "active" } });
+        void recordNotification({
+          audience: "writer",
+          userId: numericId,
+          type: "account",
+          title: "Account activated",
+          description: "Your writer account is now active. Welcome back!",
+          href: "/writer/dashboard",
+          tone: "emerald",
+        });
         return res.json({ message: "Writer set to active." });
       }
       if (action === "make-admin") {
@@ -2120,9 +2699,8 @@ app.patch("/api/admin/:resource", async (req, res) => {
               .resize(400, 400, { fit: "cover" })
               .webp({ quality: 82 })
               .toBuffer();
-            await mkdir(path.join(BACKEND_DIR, "uploads"), { recursive: true });
             const fileName = `avatar-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.webp`;
-            await writeFile(path.join(BACKEND_DIR, "uploads", fileName), webp);
+            await saveUploadedWebp(fileName, webp);
             updates.avatar = `/uploads/${fileName}`;
           } catch {
             return res.status(400).json({ error: "Profile image could not be processed." });
@@ -2176,6 +2754,9 @@ app.patch("/api/admin/:resource", async (req, res) => {
       }
       if (String(body.action ?? "") === "delete") {
         await cols.media.deleteOne({ id: numericId });
+        if (String(current.url || "").startsWith("/uploads/")) {
+          await cols.mediaBlobs.deleteOne({ fileName: path.basename(current.url) });
+        }
         return res.json({ message: "Media deleted." });
       }
       const updates = {};
@@ -2308,6 +2889,9 @@ app.delete("/api/admin/:resource", async (req, res) => {
         return res.status(403).json({ error: "You can only delete your own uploads." });
       }
       await cols.media.deleteOne({ id: numeric });
+      if (String(current.url || "").startsWith("/uploads/")) {
+        await cols.mediaBlobs.deleteOne({ fileName: path.basename(current.url) });
+      }
       return res.json({ message: "Media deleted." });
     }
     if (resource === "messages") {
