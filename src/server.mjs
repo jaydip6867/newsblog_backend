@@ -392,6 +392,7 @@ async function getCollections() {
     media: db.collection("media"),
     mediaBlobs: db.collection("media_blobs"),
     notifications: db.collection("notifications"),
+    activityLogs: db.collection("activity_logs"),
     subscribers: db.collection("subscribers"),
     settings: db.collection("settings"),
     pages: db.collection("pages"),
@@ -443,6 +444,44 @@ async function recordNotification({ audience = "admin", userId = null, type = "i
     });
   } catch (err) {
     console.error("[notifications] Failed to save event:", err.message);
+  }
+}
+
+function getReqIp(req) {
+  if (!req) return null;
+  const fwd = String(req.headers?.["x-forwarded-for"] ?? "").split(",")[0].trim();
+  return (fwd || req.socket?.remoteAddress || req.ip || "").replace(/^::ffff:/, "").slice(0, 80) || null;
+}
+
+async function recordActivity({
+  req = null,
+  user = null,
+  userName = null,
+  userEmail = null,
+  userRole = null,
+  category = "system",
+  action,
+  description = "",
+  target = null,
+}) {
+  try {
+    const { activityLogs } = await getCollections();
+    const id = `act-${Date.now()}-${randomBytes(4).toString("hex")}`;
+    await activityLogs.insertOne({
+      id,
+      userId: user?.id ?? null,
+      userName: String(user?.name ?? userName ?? "Guest").slice(0, 120),
+      userEmail: user?.email ?? userEmail ?? null,
+      userRole: user?.role ?? userRole ?? "public",
+      category: String(category).slice(0, 40),
+      action: String(action ?? "").slice(0, 120),
+      description: String(description ?? "").slice(0, 500),
+      target: target ? String(target).slice(0, 200) : null,
+      ip: getReqIp(req),
+      createdAt: new Date(),
+    });
+  } catch (err) {
+    console.error("[activity] Failed to record activity log:", err.message);
   }
 }
 
@@ -1820,6 +1859,16 @@ app.post("/api/auth/:action", async (req, res, next) => {
   const body = req.body || {};
 
   if (action === "logout") {
+    const current = await getSessionUser(req, res).catch(() => null);
+    if (current) {
+      void recordActivity({
+        req,
+        user: current,
+        category: "auth",
+        action: "Signed out",
+        description: `${current.name} (${current.role}) signed out.`,
+      });
+    }
     res.clearCookie(SESSION_COOKIE, {
       path: "/",
       sameSite: "lax",
@@ -1845,12 +1894,31 @@ app.post("/api/auth/:action", async (req, res, next) => {
     const row = await users.findOne({ email }, { projection: { id: 1, passwordHash: 1 } });
     if (!row || row.passwordHash !== hashPassword(password)) {
       recordLoginFailure(email);
+      void recordActivity({
+        req,
+        userName: email,
+        userEmail: email,
+        userRole: "public",
+        category: "auth",
+        action: "Failed sign-in attempt",
+        description: `Invalid credentials used for ${email}.`,
+      });
       return res.status(401).json({ error: "Those details do not match an active account." });
     }
     const catalog = await loadCatalog();
     const user = catalog.users.find((u) => u.id === row.id);
     if (!user || user.status !== "active") {
       recordLoginFailure(email);
+      void recordActivity({
+        req,
+        user: user ?? null,
+        userName: user?.name ?? email,
+        userEmail: email,
+        userRole: user?.role ?? "public",
+        category: "auth",
+        action: "Blocked sign-in attempt",
+        description: `Inactive or unavailable account attempted sign-in (${email}).`,
+      });
       return res.status(401).json({ error: "Those details do not match an active account." });
     }
     if (body.panel === "admin" && user.role !== "admin") {
@@ -1872,6 +1940,13 @@ app.post("/api/auth/:action", async (req, res, next) => {
       description: `${user.email} (${user.role}) logged in.`,
       href: "/admin/users",
       tone: "blue",
+    });
+    void recordActivity({
+      req,
+      user,
+      category: "auth",
+      action: "Signed in",
+      description: `Signed in to the ${user.role} panel.`,
     });
     return res.json({ user, message: `Welcome back, ${user.name.split(" ")[0]}.` });
   }
@@ -2091,6 +2166,13 @@ app.post("/api/auth/:action", async (req, res, next) => {
         description: `${email} verified their email via OTP and created a writer account.`,
         href: "/admin/users",
         tone: "emerald",
+      });
+      void recordActivity({
+        req,
+        user: newUser,
+        category: "auth",
+        action: "Account created & verified",
+        description: `${newUser.name} (${email}) verified OTP and created a writer account.`,
       });
       res.clearCookie(SESSION_COOKIE, {
         path: "/",
@@ -2474,6 +2556,16 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
       href: "/admin/messages",
       tone: "blue",
     });
+    void recordActivity({
+      req,
+      userName: name,
+      userEmail: email,
+      userRole: "public",
+      category: "public",
+      action: "Contact message sent",
+      description: `Subject: "${subject}"${phone ? ` · Phone: ${phone}` : ""}`,
+      target: `/admin/messages`,
+    });
 
     const sheetWebhook = (process.env.GOOGLE_SHEET_WEBHOOK_URL || "").trim();
     if (sheetWebhook) {
@@ -2559,6 +2651,16 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
       href: `/blog/${postRow.slug}`,
       tone: "amber",
     });
+    void recordActivity({
+      req,
+      userName: name,
+      userEmail: email,
+      userRole: "public",
+      category: "public",
+      action: "Comment submitted",
+      description: `Commented on "${postRow.title}".`,
+      target: `/blog/${postRow.slug}`,
+    });
     return res.json({ message: "Thanks — your comment is awaiting moderation and will appear shortly." });
   }
 
@@ -2570,11 +2672,78 @@ app.get("/api/admin/:resource", async (req, res) => {
   if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const { resource } = req.params;
   const isAdmin = sessionUser.role === "admin";
-  if (!isAdmin && ["users", "messages", "settings", "pages"].includes(resource)) {
+  if (!isAdmin && ["users", "messages", "settings", "pages", "activity"].includes(resource)) {
     return res.status(403).json({ error: "Admin access required." });
   }
   const cols = await getCollections();
   try {
+    if (resource === "activity") {
+      const q = String(req.query.q ?? "").trim();
+      const category = String(req.query.category ?? "all").trim().toLowerCase();
+      const role = String(req.query.role ?? "all").trim().toLowerCase();
+      const dateFrom = String(req.query.dateFrom ?? "").trim();
+      const dateTo = String(req.query.dateTo ?? "").trim();
+      const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+      const limit = Math.min(200, Math.max(10, Number(req.query.limit ?? 50) || 50));
+
+      const filter = {};
+      if (category && category !== "all") filter.category = category;
+      if (role && role !== "all") filter.userRole = role;
+      if (dateFrom || dateTo) {
+        const range = {};
+        if (dateFrom && Number.isFinite(Date.parse(dateFrom))) {
+          range.$gte = new Date(`${dateFrom}T00:00:00.000Z`);
+        }
+        if (dateTo && Number.isFinite(Date.parse(dateTo))) {
+          range.$lte = new Date(`${dateTo}T23:59:59.999Z`);
+        }
+        if (Object.keys(range).length) filter.createdAt = range;
+      }
+      if (q) {
+        const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const re = new RegExp(escaped, "i");
+        filter.$or = [
+          { userName: re },
+          { userEmail: re },
+          { action: re },
+          { description: re },
+          { ip: re },
+          { category: re },
+        ];
+      }
+
+      const startOfToday = new Date();
+      startOfToday.setHours(0, 0, 0, 0);
+
+      const [rows, total, todayCount, authCount, postsCount, mediaCount, usersCount] = await Promise.all([
+        cols.activityLogs
+          .find(filter, { projection: { _id: 0 } })
+          .sort({ createdAt: -1 })
+          .skip((page - 1) * limit)
+          .limit(limit)
+          .toArray(),
+        cols.activityLogs.countDocuments(filter),
+        cols.activityLogs.countDocuments({ createdAt: { $gte: startOfToday } }),
+        cols.activityLogs.countDocuments({ category: "auth" }),
+        cols.activityLogs.countDocuments({ category: "posts" }),
+        cols.activityLogs.countDocuments({ category: "media" }),
+        cols.activityLogs.countDocuments({ category: "users" }),
+      ]);
+
+      return res.json({
+        items: rows.map((row) => ({ ...row, createdAt: toIso(row.createdAt) })),
+        total,
+        page,
+        limit,
+        stats: {
+          today: todayCount,
+          auth: authCount,
+          posts: postsCount,
+          media: mediaCount,
+          users: usersCount,
+        },
+      });
+    }
     if (resource === "posts") {
       const filter = isAdmin ? {} : { authorId: sessionUser.id };
       return res.json(await cols.posts.find(filter, { projection: { _id: 0 } }).toArray());
@@ -2666,6 +2835,14 @@ app.post("/api/admin/:resource", async (req, res) => {
           tone: "amber",
         });
       }
+      void recordActivity({
+        req,
+        user: sessionUser,
+        category: "posts",
+        action: body.action === "submit" ? "Created & submitted post" : "Created draft post",
+        description: `Created "${title}".`,
+        target: `/admin/posts`,
+      });
       return res.status(201).json({
         post: { id, slug },
         message: body.action === "submit" ? "Submitted for review." : "Draft created.",
@@ -2764,6 +2941,14 @@ app.post("/api/admin/:resource", async (req, res) => {
         status: body.status === "inactive" ? "inactive" : "active",
         createdAt: new Date(),
       });
+      void recordActivity({
+        req,
+        user: sessionUser,
+        category: "media",
+        action: "Uploaded image",
+        description: `Uploaded "${String(body.alt ?? "").trim() || url}" to media library.`,
+        target: url,
+      });
       return res.status(201).json({
         media: {
           id,
@@ -2814,6 +2999,14 @@ app.patch("/api/admin/:resource", async (req, res) => {
       }
       if (action === "approve") {
         await cols.posts.updateOne({ id: numericId }, { $set: { status: "published", publishedAt: new Date(), updatedAt: new Date(), feedback: null } });
+        void recordActivity({
+          req,
+          user: sessionUser,
+          category: "posts",
+          action: "Approved & published post",
+          description: `Published "${current.title}".`,
+          target: `/blog/${current.slug}`,
+        });
         void recordNotification({
           audience: "writer",
           userId: current.authorId,
@@ -2836,6 +3029,14 @@ app.patch("/api/admin/:resource", async (req, res) => {
       if (action === "reject") {
         const feedback = String(body.feedback ?? "").trim() || "Please revise the article and resubmit.";
         await cols.posts.updateOne({ id: numericId }, { $set: { status: "rejected", feedback, updatedAt: new Date() } });
+        void recordActivity({
+          req,
+          user: sessionUser,
+          category: "posts",
+          action: "Rejected post",
+          description: `Rejected "${current.title}" with feedback.`,
+          target: `/admin/posts`,
+        });
         void recordNotification({
           audience: "writer",
           userId: current.authorId,
@@ -2865,6 +3066,14 @@ app.patch("/api/admin/:resource", async (req, res) => {
       }
       if (action === "move-to-draft") {
         await cols.posts.updateOne({ id: numericId }, { $set: { status: "draft", publishedAt: null, updatedAt: new Date() } });
+        void recordActivity({
+          req,
+          user: sessionUser,
+          category: "posts",
+          action: "Moved post to draft",
+          description: `Moved "${current.title}" back to drafts.`,
+          target: `/admin/posts`,
+        });
         void recordNotification({
           audience: "writer",
           userId: current.authorId,
@@ -2930,6 +3139,14 @@ app.patch("/api/admin/:resource", async (req, res) => {
           tone: "amber",
         });
       }
+      void recordActivity({
+        req,
+        user: sessionUser,
+        category: "posts",
+        action: action === "submit" ? "Submitted post for review" : "Updated post",
+        description: `${action === "submit" ? "Submitted" : "Edited"} "${title}".`,
+        target: `/admin/posts`,
+      });
       return res.json({ message: "Post updated." });
     }
 
@@ -2956,6 +3173,14 @@ app.patch("/api/admin/:resource", async (req, res) => {
           return res.status(400).json({ error: "Admin accounts cannot be set inactive." });
         }
         await cols.users.updateOne({ id: numericId }, { $set: { status: "inactive" } });
+        void recordActivity({
+          req,
+          user: sessionUser,
+          category: "users",
+          action: "Deactivated writer",
+          description: `Set user #${numericId} to inactive.`,
+          target: `/admin/users`,
+        });
         void recordNotification({
           audience: "writer",
           userId: numericId,
@@ -2969,6 +3194,14 @@ app.patch("/api/admin/:resource", async (req, res) => {
       }
       if (action === "activate" || action === "approve") {
         await cols.users.updateOne({ id: numericId }, { $set: { status: "active" } });
+        void recordActivity({
+          req,
+          user: sessionUser,
+          category: "users",
+          action: "Activated writer",
+          description: `Set user #${numericId} to active.`,
+          target: `/admin/users`,
+        });
         void recordNotification({
           audience: "writer",
           userId: numericId,
@@ -3083,7 +3316,22 @@ app.patch("/api/admin/:resource", async (req, res) => {
         }
         updates.status = body.status;
       }
-      if (Object.keys(updates).length) await cols.media.updateOne({ id: numericId }, { $set: updates });
+      if (Object.keys(updates).length) {
+        await cols.media.updateOne({ id: numericId }, { $set: updates });
+        void recordActivity({
+          req,
+          user: sessionUser,
+          category: "media",
+          action:
+            updates.status === "inactive"
+              ? "Deactivated image"
+              : updates.status === "active" && Object.keys(updates).length === 1
+                ? "Activated image"
+                : "Updated image",
+          description: `Media #${numericId} (${updates.alt ?? current.alt ?? current.url}).`,
+          target: current.url,
+        });
+      }
       return res.json({
         message:
           updates.status === "inactive"
@@ -3110,6 +3358,14 @@ app.patch("/api/admin/:resource", async (req, res) => {
       if (body.description !== undefined) updates.description = String(body.description).trim();
       if (body.content !== undefined) updates.content = markdownToBlocks(String(body.content));
       await cols.pages.updateOne({ slug: id }, { $set: updates });
+      void recordActivity({
+        req,
+        user: sessionUser,
+        category: "settings",
+        action: "Updated page",
+        description: `Updated static page "${id}".`,
+        target: `/admin/pages`,
+      });
       return res.json({ message: "Page updated." });
     }
 
@@ -3163,6 +3419,14 @@ app.patch("/api/admin/:resource", async (req, res) => {
           await cols.settings.updateOne({ key }, { $set: { key, value: String(value) } }, { upsert: true });
         }
       }
+      void recordActivity({
+        req,
+        user: sessionUser,
+        category: "settings",
+        action: Object.keys(updates).includes("site_curation") ? "Updated homepage schedule" : "Updated site settings",
+        description: `Updated keys: ${Object.keys(updates).slice(0, 6).join(", ")}.`,
+        target: Object.keys(updates).includes("site_curation") ? `/admin/featured` : `/admin/settings`,
+      });
       return res.json({ message: "Settings saved." });
     }
 
@@ -3186,7 +3450,7 @@ app.delete("/api/admin/:resource", async (req, res) => {
 
   try {
     if (resource === "posts") {
-      const current = await cols.posts.findOne({ id: numeric }, { projection: { authorId: 1 } });
+      const current = await cols.posts.findOne({ id: numeric }, { projection: { authorId: 1, title: 1 } });
       if (!current) return res.status(404).json({ error: "Post not found." });
       if (!isAdmin && current.authorId !== sessionUser.id) {
         return res.status(403).json({ error: "You can only delete your own posts." });
@@ -3194,10 +3458,25 @@ app.delete("/api/admin/:resource", async (req, res) => {
       await cols.postTags.deleteMany({ postId: numeric });
       await cols.comments.deleteMany({ postId: numeric });
       await cols.posts.deleteOne({ id: numeric });
+      void recordActivity({
+        req,
+        user: sessionUser,
+        category: "posts",
+        action: "Deleted post",
+        description: `Deleted "${current.title ?? `#${numeric}`}".`,
+      });
       return res.json({ message: "Post deleted." });
     }
     if (resource === "users") {
+      const targetUser = await cols.users.findOne({ id: numeric }, { projection: { name: 1, email: 1 } });
       await cols.users.deleteOne({ id: numeric });
+      void recordActivity({
+        req,
+        user: sessionUser,
+        category: "users",
+        action: "Deleted account",
+        description: `Deleted account ${targetUser?.name ? `"${targetUser.name}" (${targetUser.email})` : `#${numeric}`}.`,
+      });
       return res.json({ message: "Writer deleted." });
     }
     if (resource === "categories") {
@@ -3219,6 +3498,13 @@ app.delete("/api/admin/:resource", async (req, res) => {
       if (String(current.url || "").startsWith("/uploads/")) {
         await cols.mediaBlobs.deleteOne({ fileName: path.basename(current.url) });
       }
+      void recordActivity({
+        req,
+        user: sessionUser,
+        category: "media",
+        action: "Deleted image",
+        description: `Deleted media #${numeric}.`,
+      });
       return res.json({ message: "Media deleted." });
     }
     if (resource === "messages") {
