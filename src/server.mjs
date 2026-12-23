@@ -97,41 +97,73 @@ function getAppBaseUrl(req) {
   return "http://localhost:5173";
 }
 
+function smtpDotStuff(value) {
+  return String(value ?? "")
+    .replace(/\r?\n/g, "\r\n")
+    .replace(/^\./gm, "..");
+}
+
+function createSmtpReader(socket) {
+  let buffer = "";
+  const waiters = [];
+  const onData = (chunk) => {
+    buffer += chunk.toString("utf8");
+    while (waiters.length) {
+      const lines = buffer.split(/\r?\n/);
+      let endIdx = -1;
+      for (let i = 0; i < lines.length - 1; i++) {
+        if (/^\d{3} /.test(lines[i])) {
+          endIdx = i;
+          break;
+        }
+      }
+      if (endIdx === -1) break;
+      const code = Number(lines[endIdx].slice(0, 3));
+      const resp = lines.slice(0, endIdx + 1).join("\n");
+      buffer = lines.slice(endIdx + 1).join("\n");
+      const { resolve } = waiters.shift();
+      resolve({ code, resp });
+    }
+  };
+  const onError = (err) => {
+    while (waiters.length) waiters.shift().reject(err);
+  };
+  const onClose = () => {
+    onError(new Error("SMTP connection closed unexpectedly."));
+  };
+  socket.on("data", onData);
+  socket.on("error", onError);
+  socket.on("close", onClose);
+  const waitLine = () => new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+  const detach = () => {
+    socket.off("data", onData);
+    socket.off("error", onError);
+    socket.off("close", onClose);
+  };
+  return { waitLine, detach };
+}
+
 async function sendSmtpMail({ host, port, user, pass, from, to, subject, text, html }) {
-  const useTls = port === 465;
-  const socket = useTls
-    ? tls.connect({ host, port, servername: host })
-    : net.connect({ host, port });
+  const cleanPass = String(pass ?? "").replace(/\s+/g, "");
+  const cleanHost = String(host ?? "").trim();
+  const useImplicitTls = port === 465;
+
+  let socket = useImplicitTls
+    ? tls.connect({ host: cleanHost, port, servername: cleanHost })
+    : net.connect({ host: cleanHost, port });
+  socket.setTimeout(15_000, () => {
+    socket.destroy(new Error(`SMTP connection timed out after 15s (${cleanHost}:${port}).`));
+  });
 
   await new Promise((resolve, reject) => {
-    socket.once(useTls ? "secureConnect" : "connect", resolve);
+    socket.once(useImplicitTls ? "secureConnect" : "connect", resolve);
     socket.once("error", reject);
   });
 
-  let buffer = "";
-  const waitLine = () =>
-    new Promise((resolve, reject) => {
-      const onData = (chunk) => {
-        buffer += chunk.toString("utf8");
-        const lines = buffer.split(/\r?\n/);
-        for (let i = 0; i < lines.length - 1; i++) {
-          if (/^\d{3} /.test(lines[i])) {
-            socket.off("data", onData);
-            socket.off("error", reject);
-            const code = Number(lines[i].slice(0, 3));
-            const resp = lines.slice(0, i + 1).join("\n");
-            buffer = lines.slice(i + 1).join("\n");
-            return resolve({ code, resp });
-          }
-        }
-      };
-      socket.on("data", onData);
-      socket.once("error", reject);
-    });
-
+  let reader = createSmtpReader(socket);
   const cmd = async (line, expected) => {
     socket.write(`${line}\r\n`);
-    const res = await waitLine();
+    const res = await reader.waitLine();
     if (expected && !expected.includes(res.code)) {
       throw new Error(`SMTP error (${res.code}): ${res.resp}`);
     }
@@ -139,14 +171,32 @@ async function sendSmtpMail({ host, port, user, pass, from, to, subject, text, h
   };
 
   try {
-    await waitLine();
+    await reader.waitLine();
     await cmd(`EHLO meridian.press`, [250]);
-    if (user && pass) {
+
+    if (!useImplicitTls) {
+      await cmd("STARTTLS", [220]);
+      reader.detach();
+      const plainSocket = socket;
+      socket = tls.connect({ socket: plainSocket, servername: cleanHost });
+      socket.setTimeout(15_000, () => {
+        socket.destroy(new Error(`SMTP TLS connection timed out (${cleanHost}:${port}).`));
+      });
+      await new Promise((resolve, reject) => {
+        socket.once("secureConnect", resolve);
+        socket.once("error", reject);
+      });
+      reader = createSmtpReader(socket);
+      await cmd(`EHLO meridian.press`, [250]);
+    }
+
+    if (user && cleanPass) {
       await cmd("AUTH LOGIN", [334]);
-      await cmd(Buffer.from(user).toString("base64"), [334]);
-      await cmd(Buffer.from(pass).toString("base64"), [235]);
+      await cmd(Buffer.from(String(user).trim()).toString("base64"), [334]);
+      await cmd(Buffer.from(cleanPass).toString("base64"), [235]);
     }
     const cleanFrom = from.match(/<([^>]+)>/)?.[1] || from;
+    const msgDomain = cleanFrom.split("@")[1] || "meridian.press";
     await cmd(`MAIL FROM:<${cleanFrom}>`, [250]);
     await cmd(`RCPT TO:<${to}>`, [250, 251]);
     await cmd("DATA", [354]);
@@ -155,29 +205,35 @@ async function sendSmtpMail({ host, port, user, pass, from, to, subject, text, h
       `From: ${from}`,
       `To: ${to}`,
       `Subject: ${subject}`,
+      `Date: ${new Date().toUTCString()}`,
+      `Message-ID: <${randomBytes(12).toString("hex")}@${msgDomain}>`,
       "MIME-Version: 1.0",
       `Content-Type: multipart/alternative; boundary="${boundary}"`,
       "",
       `--${boundary}`,
       "Content-Type: text/plain; charset=utf-8",
       "",
-      text,
+      smtpDotStuff(text),
       `--${boundary}`,
       "Content-Type: text/html; charset=utf-8",
       "",
-      html,
+      smtpDotStuff(html),
       `--${boundary}--`,
       ".",
     ].join("\r\n");
     await cmd(body, [250]);
-    await cmd("QUIT", [221]);
+    await cmd("QUIT", [221]).catch(() => {});
   } finally {
+    reader.detach();
     socket.destroy();
   }
 }
 
 async function sendEmail({ to, subject, text, html }) {
-  const from = process.env.EMAIL_FROM || "Meridian Press <no-reply@meridian.press>";
+  const configuredFrom = (process.env.EMAIL_FROM || "").trim();
+  const smtpUser = (process.env.SMTP_USER || "").trim();
+  const from = configuredFrom || (smtpUser ? `Meridian Press <${smtpUser}>` : "Meridian Press <no-reply@meridian.press>");
+
   if (process.env.RESEND_API_KEY) {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
@@ -193,11 +249,11 @@ async function sendEmail({ to, subject, text, html }) {
     return { sent: true, provider: "resend" };
   }
 
-  if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
+  if (process.env.SMTP_HOST && smtpUser && process.env.SMTP_PASS) {
     await sendSmtpMail({
       host: process.env.SMTP_HOST,
-      port: Number(process.env.SMTP_PORT || 465),
-      user: process.env.SMTP_USER,
+      port: Number(process.env.SMTP_PORT || 587),
+      user: smtpUser,
       pass: process.env.SMTP_PASS,
       from,
       to,
@@ -209,7 +265,7 @@ async function sendEmail({ to, subject, text, html }) {
   }
 
   console.warn("[email] Email provider not configured (set RESEND_API_KEY or SMTP_* env vars).");
-  return { sent: false, provider: "none" };
+  return { sent: false, provider: "none", error: "Email provider is not configured on the server." };
 }
 
 async function sendPasswordResetEmail({ to, name, resetUrl }) {
@@ -1614,7 +1670,7 @@ app.post("/api/auth/:action", authRateLimit, async (req, res) => {
     }
     const mailResult = await issueEmailOtp(user).catch((err) => {
       console.error("[otp] Failed to resend verification email:", err.message);
-      return { sent: false };
+      return { sent: false, error: err.message };
     });
     return res.json({
       ok: true,
@@ -1622,7 +1678,9 @@ app.post("/api/auth/:action", authRateLimit, async (req, res) => {
       cooldownSeconds: 60,
       message: mailResult?.sent
         ? "A new 6-digit verification code has been sent to your email."
-        : "A new verification code was generated. Configure RESEND_API_KEY or SMTP_* to deliver emails.",
+        : mailResult?.error
+          ? `Verification code generated, but email could not be sent: ${mailResult.error}`
+          : "A new verification code was generated, but email delivery is not configured on the server.",
     });
   }
 
