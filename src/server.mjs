@@ -399,6 +399,7 @@ async function getCollections() {
     translations: db.collection("translations"),
     passwordResets: db.collection("password_resets"),
     emailOtps: db.collection("email_otps"),
+    pendingSignups: db.collection("pending_signups"),
   };
 }
 
@@ -1813,12 +1814,24 @@ app.post("/api/auth/:action", async (req, res, next) => {
     }
     if (password.length < 8) return res.status(400).json({ error: "Use at least 8 characters for your password." });
 
-    const { users } = await getCollections();
+    const { users, pendingSignups } = await getCollections();
     const existing = await users.findOne({ email }, { projection: { id: 1 } });
     if (existing) return res.status(409).json({ error: "An account with that email already exists." });
 
-    const username = await uniqueUsername(name);
-    let avatarUrl = "/images/author-theo.webp";
+    const existingPending = await pendingSignups.findOne({ email });
+    if (existingPending?.lastSentAt) {
+      const elapsed = Date.now() - new Date(existingPending.lastSentAt).getTime();
+      if (elapsed < OTP_COOLDOWN_MS) {
+        const retryAfter = Math.ceil((OTP_COOLDOWN_MS - elapsed) / 1000);
+        res.setHeader("Retry-After", String(retryAfter));
+        return res.status(429).json({
+          error: `A verification code was already sent. Please wait ${retryAfter}s or verify your OTP.`,
+          retryAfter,
+        });
+      }
+    }
+
+    let avatarUrl = existingPending?.avatar || "/images/author-theo.webp";
     const avatarDataUrl = String(body.avatarDataUrl ?? "").trim();
     if (avatarDataUrl.startsWith("data:image/")) {
       const base64 = avatarDataUrl.split(",")[1];
@@ -1838,53 +1851,54 @@ app.post("/api/auth/:action", async (req, res, next) => {
       }
     }
 
-    const id = await getNextSequence("users");
     const cleanOptionalUrl = (v) => {
       const s = String(v ?? "").trim().slice(0, 300);
       if (!s) return null;
       return /^https?:\/\//i.test(s) ? s : `https://${s}`;
     };
     const bio = String(body.bio ?? "").trim().slice(0, 1000) || "New contributor to Meridian Press.";
-    const newUser = {
-      id,
-      username,
-      email,
-      name,
-      role: "writer",
-      status: "active",
-      emailVerified: false,
-      bio,
-      avatar: avatarUrl,
-      website: cleanOptionalUrl(body.website),
-      twitter: cleanOptionalUrl(body.twitter),
-      linkedin: cleanOptionalUrl(body.linkedin),
-      instagram: cleanOptionalUrl(body.instagram),
-      facebook: cleanOptionalUrl(body.facebook),
-      passwordHash: hashPassword(password),
-      createdAt: new Date(),
-    };
-    await users.insertOne(newUser);
-    void recordNotification({
-      audience: "admin",
-      type: "signup",
-      title: `New writer registered: ${name}`,
-      description: `${email} created a writer account and awaits email verification.`,
-      href: "/admin/users",
-      tone: "emerald",
-    });
-    const mailResult = await issueEmailOtp(newUser, "verify").catch((err) => {
-      console.error("[otp] Failed to send verification email:", err.message);
+    const otp = String(randomInt(100000, 1000000));
+    const now = new Date();
+    // Do NOT create account in `users` until the 6-digit OTP is verified!
+    await pendingSignups.updateOne(
+      { email },
+      {
+        $set: {
+          email,
+          name,
+          bio,
+          avatar: avatarUrl,
+          website: cleanOptionalUrl(body.website),
+          twitter: cleanOptionalUrl(body.twitter),
+          linkedin: cleanOptionalUrl(body.linkedin),
+          instagram: cleanOptionalUrl(body.instagram),
+          facebook: cleanOptionalUrl(body.facebook),
+          passwordHash: hashPassword(password),
+          otpHash: hashToken(`pending:${email}:${otp}`),
+          attempts: 0,
+          maxAttempts: OTP_MAX_ATTEMPTS,
+          expiresAt: new Date(now.getTime() + OTP_TTL_MS),
+          lastSentAt: now,
+          createdAt: now,
+        },
+      },
+      { upsert: true },
+    );
+
+    const mailResult = await sendOtpEmail({ to: email, name, otp, purpose: "verify" }).catch((err) => {
+      console.error("[otp] Failed to send signup verification email:", err.message);
       return { sent: false };
     });
-    res.cookie(SESSION_COOKIE, createSessionToken(id), sessionCookieOptions());
+
     return res.json({
       ok: true,
       requiresVerification: true,
+      pendingCreation: true,
       email,
       emailSent: Boolean(mailResult?.sent),
       message: mailResult?.sent
-        ? "Account created! We sent a 6-digit verification code to your email. Please check your Inbox and Spam/Junk folder."
-        : "Account created! Please verify your email address to unlock your dashboard.",
+        ? "We sent a 6-digit OTP to your email. Verify it to finish creating your account (check Spam/Junk too)."
+        : "Unable to send the verification email right now. Please try Resend OTP in a minute.",
     });
   }
 
@@ -1901,9 +1915,82 @@ app.post("/api/auth/:action", async (req, res, next) => {
         error: `Too many incorrect verification attempts. Please wait ${Math.ceil(otpLockedSec / 60)} minute(s) and try again.`,
       });
     }
-    const { users, emailOtps } = await getCollections();
+    const { users, emailOtps, pendingSignups } = await getCollections();
+
+    // 1. Primary path: pending signup — create user account ONLY after OTP is verified!
+    const pending = await pendingSignups.findOne({ email });
+    if (pending) {
+      if (new Date(pending.expiresAt).getTime() < Date.now()) {
+        return res.status(400).json({ error: "Verification code expired. Please click Resend OTP." });
+      }
+      if ((pending.attempts ?? 0) >= (pending.maxAttempts ?? OTP_MAX_ATTEMPTS)) {
+        return res.status(429).json({ error: "Too many incorrect attempts. Please request a new OTP." });
+      }
+      const expectedHash = hashToken(`pending:${email}:${otp}`);
+      if (expectedHash !== pending.otpHash) {
+        const nextAttempts = (pending.attempts ?? 0) + 1;
+        const emailFails = recordOtpFailure(email);
+        const maxAtt = pending.maxAttempts ?? OTP_MAX_ATTEMPTS;
+        await pendingSignups.updateOne(
+          { _id: pending._id },
+          { $set: nextAttempts >= maxAtt ? { attempts: nextAttempts, expiresAt: new Date(0) } : { attempts: nextAttempts } },
+        );
+        if (emailFails >= OTP_EMAIL_MAX_FAILS || nextAttempts >= maxAtt) {
+          return res.status(429).json({
+            error: "Too many incorrect attempts. Verification has been temporarily locked. Please wait before trying again.",
+          });
+        }
+        const remaining = Math.max(0, Math.min(maxAtt - nextAttempts, OTP_EMAIL_MAX_FAILS - emailFails));
+        return res.status(400).json({
+          error: `Incorrect code. ${remaining} attempt(s) remaining.`,
+        });
+      }
+
+      const alreadyExists = await users.findOne({ email }, { projection: { id: 1 } });
+      if (alreadyExists) {
+        await pendingSignups.deleteOne({ _id: pending._id });
+        return res.status(409).json({ error: "An account with that email already exists. Please sign in." });
+      }
+
+      const id = await getNextSequence("users");
+      const username = await uniqueUsername(pending.name);
+      const newUser = {
+        id,
+        username,
+        email: pending.email,
+        name: pending.name,
+        role: "writer",
+        status: "active",
+        emailVerified: true,
+        bio: pending.bio ?? "New contributor to Meridian Press.",
+        avatar: pending.avatar ?? "/images/author-theo.webp",
+        website: pending.website ?? null,
+        twitter: pending.twitter ?? null,
+        linkedin: pending.linkedin ?? null,
+        instagram: pending.instagram ?? null,
+        facebook: pending.facebook ?? null,
+        passwordHash: pending.passwordHash,
+        createdAt: new Date(),
+      };
+      await users.insertOne(newUser);
+      await pendingSignups.deleteOne({ _id: pending._id });
+      otpFailedByEmail.delete(email);
+
+      void recordNotification({
+        audience: "admin",
+        type: "signup",
+        title: `New verified writer joined: ${newUser.name}`,
+        description: `${email} verified their email via OTP and created a writer account.`,
+        href: "/admin/users",
+        tone: "emerald",
+      });
+      res.cookie(SESSION_COOKIE, createSessionToken(id), sessionCookieOptions());
+      return res.json({ ok: true, message: "Email verified and account created! Welcome to your writer dashboard." });
+    }
+
+    // 2. Legacy fallback for older unverified accounts created before OTP-first signup
     const user = await users.findOne({ email }, { projection: { id: 1, emailVerified: 1 } });
-    if (!user) return res.status(404).json({ error: "Account not found." });
+    if (!user) return res.status(404).json({ error: "No pending signup found for that email. Please sign up again." });
     if (user.emailVerified !== false) {
       return res.json({ ok: true, message: "Your email is already verified." });
     }
@@ -1960,7 +2047,50 @@ app.post("/api/auth/:action", async (req, res, next) => {
     if (!EMAIL_RE.test(email)) {
       return res.status(400).json({ error: "Please enter a valid email address." });
     }
-    const { users, emailOtps } = await getCollections();
+    const { users, emailOtps, pendingSignups } = await getCollections();
+
+    // 1. Resend for pending signup first
+    const pending = await pendingSignups.findOne({ email });
+    if (pending) {
+      if (pending.lastSentAt) {
+        const elapsed = Date.now() - new Date(pending.lastSentAt).getTime();
+        if (elapsed < OTP_COOLDOWN_MS) {
+          const retryAfter = Math.ceil((OTP_COOLDOWN_MS - elapsed) / 1000);
+          res.setHeader("Retry-After", String(retryAfter));
+          return res.status(429).json({
+            error: `Please wait ${retryAfter}s before requesting a new code.`,
+            retryAfter,
+          });
+        }
+      }
+      const otp = String(randomInt(100000, 1000000));
+      const now = new Date();
+      await pendingSignups.updateOne(
+        { _id: pending._id },
+        {
+          $set: {
+            otpHash: hashToken(`pending:${email}:${otp}`),
+            attempts: 0,
+            expiresAt: new Date(now.getTime() + OTP_TTL_MS),
+            lastSentAt: now,
+          },
+        },
+      );
+      const mailResult = await sendOtpEmail({ to: email, name: pending.name, otp, purpose: "verify" }).catch((err) => {
+        console.error("[otp] Failed to resend pending signup OTP:", err.message);
+        return { sent: false };
+      });
+      return res.json({
+        ok: true,
+        emailSent: Boolean(mailResult?.sent),
+        cooldownSeconds: 60,
+        message: mailResult?.sent
+          ? "A new 6-digit verification code has been sent to your email. Please check your Inbox and Spam/Junk folder."
+          : "Unable to send the verification email right now. Please try again later.",
+      });
+    }
+
+    // 2. Legacy fallback for older unverified accounts
     const user = await users.findOne(
       { email, status: "active" },
       { projection: { id: 1, name: 1, email: 1, emailVerified: 1 } },
