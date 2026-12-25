@@ -12,6 +12,7 @@ import cors from "cors";
 import cookieParser from "cookie-parser";
 import { Binary, MongoClient } from "mongodb";
 import sharp from "sharp";
+import { escapeEmailHtml, slugify, smtpDotStuff } from "./utils/text.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BACKEND_DIR = path.resolve(__dirname, "..");
@@ -96,12 +97,6 @@ function getAppBaseUrl(req) {
   if (configured) return configured;
   if (req) return `${req.protocol}://${req.get("host")}`;
   return "http://localhost:5173";
-}
-
-function smtpDotStuff(value) {
-  return String(value ?? "")
-    .replace(/\r?\n/g, "\r\n")
-    .replace(/^\./gm, "..");
 }
 
 function createSmtpReader(socket) {
@@ -297,15 +292,6 @@ async function sendPasswordResetEmail({ to, name, resetUrl }) {
     <p style="font-size:12px;color:#64748b">If you did not request this, you can safely ignore this email.</p>
   </div>`;
   return sendEmail({ to, subject, text, html });
-}
-
-function escapeEmailHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }
 
 function makeUnsubscribeToken(email) {
@@ -692,15 +678,6 @@ function verifySessionToken(token) {
   } catch {
     return null;
   }
-}
-
-function slugify(value) {
-  return String(value ?? "")
-    .toLowerCase()
-    .trim()
-    .replace(/['’]/g, "")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
 }
 
 function blocksToPlainText(blocks) {
