@@ -2949,14 +2949,20 @@ app.get("/api/admin/:resource", async (req, res) => {
       const q = String(req.query.q ?? "").trim();
       const category = String(req.query.category ?? "all").trim().toLowerCase();
       const role = String(req.query.role ?? "all").trim().toLowerCase();
+      const userEmailFilter = String(req.query.userEmail ?? "").trim().toLowerCase();
       const dateFrom = String(req.query.dateFrom ?? "").trim();
       const dateTo = String(req.query.dateTo ?? "").trim();
+      const format = String(req.query.format ?? "json").trim().toLowerCase();
       const page = Math.max(1, Number(req.query.page ?? 1) || 1);
       const limit = Math.min(200, Math.max(10, Number(req.query.limit ?? 50) || 50));
 
       const filter = {};
       if (category && category !== "all") filter.category = category;
       if (role && role !== "all") filter.userRole = role;
+      if (userEmailFilter) {
+        const escEmail = userEmailFilter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        filter.userEmail = new RegExp(escEmail, "i");
+      }
       if (dateFrom || dateTo) {
         const range = {};
         if (dateFrom && Number.isFinite(Date.parse(dateFrom))) {
@@ -2978,6 +2984,65 @@ app.get("/api/admin/:resource", async (req, res) => {
           { ip: re },
           { category: re },
         ];
+      }
+
+      if (format === "csv") {
+        const maxRows = Math.min(10000, Math.max(1, Number(req.query.limit ?? 5000) || 5000));
+        const exportRows = await cols.activityLogs
+          .find(filter, { projection: { _id: 0 } })
+          .sort({ createdAt: -1 })
+          .limit(maxRows)
+          .toArray();
+
+        const safeCsvCell = (val) => {
+          let s = String(val ?? "");
+          if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+          return `"${s.replace(/"/g, '""')}"`;
+        };
+        const header = ["Date & Time (ISO)", "Date & Time (Readable)", "User", "Email", "Role", "Category", "Action", "Description", "IP"];
+        const lines = exportRows.map((row) => {
+          const iso = toIso(row.createdAt);
+          const readable = new Date(iso).toLocaleString("en-US", {
+            year: "numeric",
+            month: "short",
+            day: "numeric",
+            hour: "numeric",
+            minute: "2-digit",
+            second: "2-digit",
+          });
+          return [
+            safeCsvCell(iso),
+            safeCsvCell(readable),
+            safeCsvCell(row.userName),
+            safeCsvCell(row.userEmail),
+            safeCsvCell(row.userRole),
+            safeCsvCell(row.category),
+            safeCsvCell(row.action),
+            safeCsvCell(row.description),
+            safeCsvCell(row.ip),
+          ].join(",");
+        });
+
+        const parts = ["meridian-activity-log"];
+        if (category && category !== "all") parts.push(category.replace(/[^a-z0-9-]/g, ""));
+        if (role && role !== "all") parts.push(role.replace(/[^a-z0-9-]/g, ""));
+        if (dateFrom) parts.push(`from-${dateFrom}`);
+        if (dateTo) parts.push(`to-${dateTo}`);
+        const fileName = `${parts.join("-")}.csv`;
+
+        void recordActivity({
+          req,
+          user: sessionUser,
+          category: "settings",
+          action: "Exported activity log CSV",
+          description: `Downloaded ${exportRows.length} row(s) (${category}/${role}${dateFrom || dateTo ? `, ${dateFrom || "start"} to ${dateTo || "now"}` : ""}).`,
+          target: "/admin/activity",
+        });
+
+        res.setHeader("Content-Type", "text/csv; charset=utf-8");
+        res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+        res.setHeader("X-Export-Count", String(exportRows.length));
+        return res.send(`\uFEFF${header.join(",")}\n${lines.join("\n")}`);
       }
 
       const startOfToday = new Date();
