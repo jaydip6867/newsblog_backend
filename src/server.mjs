@@ -3905,8 +3905,11 @@ app.get("/ads.txt", async (_req, res) => {
   res.type("text/plain").send(row?.value ?? "google.com, pub-0000000000000000, DIRECT, f08c47fec0942fa0");
 });
 
-app.get("/robots.txt", (_req, res) => {
-  res.type("text/plain").send("User-agent: *\nAllow: /\nDisallow: /admin/\nDisallow: /writer/\nSitemap: /sitemap.xml\n");
+app.get("/robots.txt", (req, res) => {
+  const baseUrl = getAppBaseUrl(req);
+  res
+    .type("text/plain")
+    .send(`User-agent: *\nAllow: /\nDisallow: /admin/\nDisallow: /writer/\nSitemap: ${baseUrl}/sitemap.xml\n`);
 });
 
 app.get("/sitemap.xml", async (req, res) => {
