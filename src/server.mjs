@@ -299,6 +299,174 @@ async function sendPasswordResetEmail({ to, name, resetUrl }) {
   return sendEmail({ to, subject, text, html });
 }
 
+function escapeEmailHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function makeUnsubscribeToken(email) {
+  const cleanEmail = String(email ?? "").trim().toLowerCase();
+  const payload = Buffer.from(cleanEmail, "utf8").toString("base64url");
+  return `${payload}.${sign(`unsub:${cleanEmail}`)}`;
+}
+
+function verifyUnsubscribeToken(token) {
+  const parts = String(token ?? "").split(".");
+  if (parts.length !== 2) return null;
+  try {
+    const email = Buffer.from(parts[0], "base64url").toString("utf8").trim().toLowerCase();
+    if (!EMAIL_RE.test(email)) return null;
+    const expected = sign(`unsub:${email}`);
+    const a = Buffer.from(parts[1], "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+    return email;
+  } catch {
+    return null;
+  }
+}
+
+async function sendNewsletterWelcomeEmail({ to, baseUrl }) {
+  const unsubUrl = `${baseUrl}/api/public/unsubscribe?token=${encodeURIComponent(makeUnsubscribeToken(to))}`;
+  const subject = "Welcome to The Sunday note — Meridian Press";
+  const text = `Hi there,\n\nThanks for subscribing to The Sunday note from Meridian Press!\n\nEvery Sunday we send one calm, considered digest featuring our best articles and ideas worth keeping.\n\nRead the latest: ${baseUrl}\n\nUnsubscribe anytime: ${unsubUrl}`;
+  const html = `<div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;color:#0f172a;line-height:1.6">
+    <div style="margin-bottom:20px">
+      <span style="display:inline-block;background:#1d4ed8;color:#fff;font-weight:700;font-size:13px;padding:6px 10px;border-radius:8px">MP</span>
+      <span style="font-size:18px;font-weight:700;margin-left:8px;vertical-align:middle">Meridian Press</span>
+    </div>
+    <h2 style="margin:0 0 10px;font-size:22px">Welcome to The Sunday note</h2>
+    <p style="margin:0 0 14px;color:#334155">You&apos;re on the list! Every Sunday we send one carefully edited email with the best articles we published and one idea worth keeping. No noise, no spam.</p>
+    <p style="margin:22px 0"><a href="${escapeEmailHtml(baseUrl)}" style="background:#1d4ed8;color:#fff;padding:11px 18px;border-radius:8px;text-decoration:none;font-weight:600;display:inline-block">Explore latest articles</a></p>
+    <hr style="border:none;border-top:1px solid #e2e8f0;margin:24px 0" />
+    <p style="font-size:12px;color:#64748b;margin:0">You received this because ${escapeEmailHtml(to)} subscribed at Meridian Press. <a href="${escapeEmailHtml(unsubUrl)}" style="color:#475569">Unsubscribe</a></p>
+  </div>`;
+  return sendEmail({ to, subject, text, html });
+}
+
+function buildSundayNoteEmail({ subject, intro, posts, baseUrl, to }) {
+  const unsubUrl = `${baseUrl}/api/public/unsubscribe?token=${encodeURIComponent(makeUnsubscribeToken(to))}`;
+  const safeIntro = escapeEmailHtml(intro || "Here are the best stories we published this week on Meridian Press.");
+  const postTextLines = posts.map(
+    (p, i) => `${i + 1}. ${p.title} (${p.category?.name ?? "Article"})\n   ${p.excerpt ?? ""}\n   Read: ${baseUrl}/blog/${p.slug}`,
+  );
+  const text = `${intro || "Here are the best stories we published this week on Meridian Press."}\n\n${postTextLines.join("\n\n")}\n\nVisit Meridian Press: ${baseUrl}\nUnsubscribe: ${unsubUrl}`;
+
+  const postsHtml = posts
+    .map(
+      (p) => `<div style="padding:14px 0;border-bottom:1px solid #e2e8f0">
+        <p style="margin:0 0 4px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;color:#1d4ed8">${escapeEmailHtml(p.category?.name ?? "Article")}</p>
+        <h3 style="margin:0 0 6px;font-size:17px"><a href="${escapeEmailHtml(`${baseUrl}/blog/${p.slug}`)}" style="color:#0f172a;text-decoration:none">${escapeEmailHtml(p.title)}</a></h3>
+        <p style="margin:0 0 8px;font-size:13px;color:#475569">${escapeEmailHtml(p.excerpt ?? "")}</p>
+        <a href="${escapeEmailHtml(`${baseUrl}/blog/${p.slug}`)}" style="font-size:12px;font-weight:600;color:#1d4ed8;text-decoration:none">Read article →</a>
+      </div>`,
+    )
+    .join("");
+
+  const html = `<div style="font-family:Arial,sans-serif;max-width:580px;margin:0 auto;color:#0f172a;line-height:1.6">
+    <div style="margin-bottom:20px">
+      <span style="display:inline-block;background:#1d4ed8;color:#fff;font-weight:700;font-size:13px;padding:6px 10px;border-radius:8px">MP</span>
+      <span style="font-size:18px;font-weight:700;margin-left:8px;vertical-align:middle">The Sunday note</span>
+    </div>
+    <h2 style="margin:0 0 12px;font-size:22px">${escapeEmailHtml(subject)}</h2>
+    <p style="margin:0 0 18px;color:#334155;white-space:pre-line">${safeIntro}</p>
+    ${posts.length ? `<div style="border-top:1px solid #e2e8f0">${postsHtml}</div>` : ""}
+    <p style="margin:24px 0"><a href="${escapeEmailHtml(baseUrl)}" style="background:#1d4ed8;color:#fff;padding:11px 18px;border-radius:8px;text-decoration:none;font-weight:600;display:inline-block">Read more on Meridian Press</a></p>
+    <hr style="border:none;border-top:1px solid #e2e8f0;margin:24px 0" />
+    <p style="font-size:12px;color:#64748b;margin:0">Sent by Meridian Press to ${escapeEmailHtml(to)}. <a href="${escapeEmailHtml(unsubUrl)}" style="color:#475569">Unsubscribe</a></p>
+  </div>`;
+
+  return { subject, text, html };
+}
+
+async function sendSundayNoteBroadcast({ subject, intro, includeLatest = true, baseUrl }) {
+  const cols = await getCollections();
+  const activeSubs = await cols.subscribers
+    .find({ status: { $ne: "unsubscribed" } }, { projection: { _id: 0, email: 1 } })
+    .toArray();
+  let posts = [];
+  if (includeLatest) {
+    const catalog = await loadCatalog();
+    posts = catalog.posts.filter((p) => p.status === "published").slice(0, 5);
+  }
+  let sent = 0;
+  let failed = 0;
+  for (const sub of activeSubs) {
+    try {
+      const payload = buildSundayNoteEmail({ subject, intro, posts, baseUrl, to: sub.email });
+      const res = await sendEmail({ to: sub.email, ...payload });
+      if (res?.sent) sent += 1;
+      else failed += 1;
+    } catch (err) {
+      failed += 1;
+      console.error("[newsletter] Failed sending Sunday note to", sub.email, err.message);
+    }
+  }
+  const nowIso = new Date().toISOString();
+  await cols.settings.updateOne(
+    { key: "last_sunday_note_sent" },
+    { $set: { key: "last_sunday_note_sent", value: nowIso.slice(0, 10) } },
+    { upsert: true },
+  );
+  await cols.settings.updateOne(
+    { key: "last_sunday_note_meta" },
+    {
+      $set: {
+        key: "last_sunday_note_meta",
+        value: JSON.stringify({ sentAt: nowIso, subject, sent, failed, total: activeSubs.length }),
+      },
+    },
+    { upsert: true },
+  );
+  return { sent, failed, total: activeSubs.length };
+}
+
+let sundaySchedulerRunning = false;
+async function runWeeklySundayNoteCheck() {
+  if (sundaySchedulerRunning) return;
+  sundaySchedulerRunning = true;
+  try {
+    const { settings } = await getCollections();
+    const autoRow = await settings.findOne({ key: "sunday_note_auto_enabled" });
+    if (autoRow?.value !== "true") return;
+    const now = new Date();
+    const targetHour = Number(process.env.SUNDAY_NOTE_HOUR_UTC ?? 9);
+    if (now.getUTCDay() !== 0 || now.getUTCHours() < targetHour) return;
+    const todayIso = now.toISOString().slice(0, 10);
+    const lastRow = await settings.findOne({ key: "last_sunday_note_sent" });
+    if (lastRow?.value === todayIso) return;
+
+    const baseUrl = getAppBaseUrl();
+    const subject = `The Sunday note — ${now.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}`;
+    const intro = "Happy Sunday! Here are our top stories from the week at Meridian Press.";
+    const result = await sendSundayNoteBroadcast({ subject, intro, includeLatest: true, baseUrl });
+    void recordNotification({
+      audience: "admin",
+      type: "newsletter",
+      title: `Weekly Sunday note sent (${result.sent}/${result.total})`,
+      description: result.failed > 0 ? `${result.failed} delivery error(s).` : "All active subscribers received this week's digest.",
+      href: "/admin/subscribers",
+      tone: result.failed > 0 ? "amber" : "emerald",
+    });
+    void recordActivity({
+      userName: "System Scheduler",
+      userRole: "admin",
+      category: "public",
+      action: "Auto-sent weekly Sunday note",
+      description: `Sent to ${result.sent} of ${result.total} active subscriber(s).`,
+      target: "/admin/subscribers",
+    });
+  } catch (err) {
+    console.error("[newsletter] Weekly scheduler error:", err.message);
+  } finally {
+    sundaySchedulerRunning = false;
+  }
+}
+
 const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_COOLDOWN_MS = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
@@ -2518,16 +2686,66 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
   if (action === "newsletter") {
     const email = clean(body.email, 200).toLowerCase();
     if (!EMAIL_RE.test(email)) return res.status(400).json({ error: "Enter a valid email address." });
-    const existing = await cols.subscribers.findOne({ email }, { projection: { id: 1 } });
-    if (!existing) {
-      const id = await getNextSequence("subscribers");
-      await cols.subscribers.updateOne(
-        { email },
-        { $setOnInsert: { id, email, createdAt: new Date() } },
-        { upsert: true },
-      );
+    const existing = await cols.subscribers.findOne({ email }, { projection: { id: 1, status: 1 } });
+    const isNew = !existing;
+    const wasUnsubscribed = existing?.status === "unsubscribed";
+    let subId = existing?.id;
+    const createdAt = new Date();
+    if (isNew) {
+      subId = await getNextSequence("subscribers");
+      await cols.subscribers.insertOne({ id: subId, email, status: "active", createdAt, unsubscribedAt: null });
+    } else if (wasUnsubscribed) {
+      await cols.subscribers.updateOne({ email }, { $set: { status: "active", unsubscribedAt: null, updatedAt: createdAt } });
     }
-    return res.json({ message: "You are on the list. The next Sunday note arrives on Sunday." });
+
+    if (isNew || wasUnsubscribed) {
+      const baseUrl = getAppBaseUrl(req);
+      void sendNewsletterWelcomeEmail({ to: email, baseUrl }).catch((err) => {
+        console.error("[newsletter] Failed to send welcome email:", err.message);
+      });
+      void recordNotification({
+        audience: "admin",
+        type: "newsletter",
+        title: wasUnsubscribed ? `Subscriber re-joined: ${email}` : `New Sunday note subscriber: ${email}`,
+        description: "They were added to The Sunday note list and sent a confirmation email.",
+        href: "/admin/subscribers",
+        tone: "emerald",
+      });
+      void recordActivity({
+        req,
+        userName: email,
+        userEmail: email,
+        userRole: "public",
+        category: "public",
+        action: wasUnsubscribed ? "Re-subscribed to Sunday note" : "Subscribed to Sunday note",
+        description: `${email} subscribed to The Sunday note newsletter.`,
+        target: "/admin/subscribers",
+      });
+      const newsletterSheetUrl = (process.env.NEWSLETTER_SHEET_WEBHOOK_URL || "").trim();
+      if (newsletterSheetUrl) {
+        fetch(newsletterSheetUrl, {
+          method: "POST",
+          redirect: "follow",
+          headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(12000),
+          body: JSON.stringify({
+            action: "newsletter",
+            id: subId,
+            email,
+            status: "active",
+            createdAt: createdAt.toISOString(),
+          }),
+        }).catch((err) => {
+          console.error("[sheets] Failed to sync newsletter subscriber:", err.message);
+        });
+      }
+    }
+
+    return res.json({
+      message: isNew || wasUnsubscribed
+        ? "You are on the list! We sent a welcome email and the next Sunday note arrives on Sunday."
+        : "You are already subscribed to The Sunday note.",
+    });
   }
 
   if (action === "message") {
@@ -2667,16 +2885,89 @@ app.post("/api/public/:action", publicFormRateLimit, async (req, res) => {
   return res.status(404).json({ error: "Unknown action." });
 });
 
+app.get("/api/public/unsubscribe", async (req, res) => {
+  const email = verifyUnsubscribeToken(req.query.token);
+  if (!email) {
+    return res
+      .status(400)
+      .type("html")
+      .send(`<!doctype html><html><head><title>Invalid link — Meridian Press</title><meta name="viewport" content="width=device-width,initial-scale=1"/></head><body style="font-family:Arial,sans-serif;background:#faf9f6;color:#0f172a;display:grid;place-items:center;min-height:100vh;margin:0;padding:16px"><div style="max-width:440px;background:#fff;border:1px solid #e5e2dc;border-radius:12px;padding:28px;text-align:center"><h1 style="margin:0 0 8px;font-size:22px">Invalid unsubscribe link</h1><p style="color:#475569;font-size:14px">This link is invalid or corrupted.</p><a href="${escapeEmailHtml(getAppBaseUrl(req))}" style="display:inline-block;margin-top:16px;background:#1d4ed8;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-size:13px;font-weight:600">Back to Meridian Press</a></div></body></html>`);
+  }
+  const { subscribers } = await getCollections();
+  await subscribers.updateOne(
+    { email },
+    { $set: { status: "unsubscribed", unsubscribedAt: new Date() } },
+  );
+  void recordActivity({
+    req,
+    userName: email,
+    userEmail: email,
+    userRole: "public",
+    category: "public",
+    action: "Unsubscribed from Sunday note",
+    description: `${email} unsubscribed via email link.`,
+    target: "/admin/subscribers",
+  });
+  return res
+    .type("html")
+    .send(`<!doctype html><html><head><title>Unsubscribed — Meridian Press</title><meta name="viewport" content="width=device-width,initial-scale=1"/></head><body style="font-family:Arial,sans-serif;background:#faf9f6;color:#0f172a;display:grid;place-items:center;min-height:100vh;margin:0;padding:16px"><div style="max-width:440px;background:#fff;border:1px solid #e5e2dc;border-radius:12px;padding:28px;text-align:center"><h1 style="margin:0 0 8px;font-size:22px">You&apos;ve been unsubscribed</h1><p style="color:#475569;font-size:14px"><strong>${escapeEmailHtml(email)}</strong> will no longer receive The Sunday note.</p><a href="${escapeEmailHtml(getAppBaseUrl(req))}" style="display:inline-block;margin-top:16px;background:#1d4ed8;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-size:13px;font-weight:600">Back to Meridian Press</a></div></body></html>`);
+});
+
 app.get("/api/admin/:resource", async (req, res) => {
   const sessionUser = await getSessionUser(req, res);
   if (!sessionUser) return res.status(401).json({ error: "Authentication required." });
   const { resource } = req.params;
   const isAdmin = sessionUser.role === "admin";
-  if (!isAdmin && ["users", "messages", "settings", "pages", "activity"].includes(resource)) {
+  if (!isAdmin && ["users", "messages", "settings", "pages", "activity", "subscribers"].includes(resource)) {
     return res.status(403).json({ error: "Admin access required." });
   }
   const cols = await getCollections();
   try {
+    if (resource === "subscribers") {
+      const q = String(req.query.q ?? "").trim().toLowerCase();
+      const statusFilter = String(req.query.status ?? "all").trim().toLowerCase();
+      const allRows = await cols.subscribers.find({}, { projection: { _id: 0 } }).sort({ createdAt: -1 }).toArray();
+      const now = Date.now();
+      const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
+      const startOfToday = new Date();
+      startOfToday.setHours(0, 0, 0, 0);
+
+      const normalized = allRows.map((row) => ({
+        id: row.id,
+        email: row.email,
+        status: row.status === "unsubscribed" ? "unsubscribed" : "active",
+        createdAt: toIso(row.createdAt),
+        unsubscribedAt: row.unsubscribedAt ? toIso(row.unsubscribedAt) : null,
+      }));
+      const items = normalized.filter((item) => {
+        if (statusFilter !== "all" && item.status !== statusFilter) return false;
+        if (q && !item.email.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      const stats = {
+        total: normalized.length,
+        active: normalized.filter((s) => s.status === "active").length,
+        unsubscribed: normalized.filter((s) => s.status === "unsubscribed").length,
+        thisWeek: normalized.filter((s) => new Date(s.createdAt).getTime() >= weekAgo).length,
+        today: normalized.filter((s) => new Date(s.createdAt).getTime() >= startOfToday.getTime()).length,
+      };
+      const [autoRow, metaRow] = await Promise.all([
+        cols.settings.findOne({ key: "sunday_note_auto_enabled" }),
+        cols.settings.findOne({ key: "last_sunday_note_meta" }),
+      ]);
+      let lastSentMeta = null;
+      if (metaRow?.value) {
+        try {
+          lastSentMeta = JSON.parse(metaRow.value);
+        } catch {}
+      }
+      return res.json({
+        items,
+        stats,
+        autoEnabled: autoRow?.value === "true",
+        lastSentMeta,
+      });
+    }
     if (resource === "activity") {
       const q = String(req.query.q ?? "").trim();
       const category = String(req.query.category ?? "all").trim().toLowerCase();
@@ -2957,6 +3248,59 @@ app.post("/api/admin/:resource", async (req, res) => {
           status: body.status === "inactive" ? "inactive" : "active",
         },
       });
+    }
+
+    if (resource === "subscribers") {
+      const action = String(body.action ?? "");
+      if (action === "toggle-auto") {
+        const enabled = Boolean(body.enabled);
+        await cols.settings.updateOne(
+          { key: "sunday_note_auto_enabled" },
+          { $set: { key: "sunday_note_auto_enabled", value: enabled ? "true" : "false" } },
+          { upsert: true },
+        );
+        void recordActivity({
+          req,
+          user: sessionUser,
+          category: "settings",
+          action: enabled ? "Enabled auto Sunday note" : "Disabled auto Sunday note",
+          description: `Weekly automatic Sunday note sending set to ${enabled ? "ON" : "OFF"}.`,
+          target: "/admin/subscribers",
+        });
+        return res.json({ ok: true, autoEnabled: enabled, message: enabled ? "Weekly Sunday note auto-send enabled." : "Weekly Sunday note auto-send paused." });
+      }
+      if (action === "send-now") {
+        const subject = String(body.subject ?? "").trim().slice(0, 180) || "The Sunday note — Meridian Press";
+        const intro = String(body.intro ?? "").trim().slice(0, 2000);
+        const includeLatest = body.includeLatest !== false;
+        const baseUrl = getAppBaseUrl(req);
+        const result = await sendSundayNoteBroadcast({ subject, intro, includeLatest, baseUrl });
+        void recordNotification({
+          audience: "admin",
+          type: "newsletter",
+          title: `Sunday note sent (${result.sent}/${result.total})`,
+          description: result.failed > 0 ? `${result.failed} failed.` : "Delivered to all active subscribers.",
+          href: "/admin/subscribers",
+          tone: result.failed > 0 ? "amber" : "emerald",
+        });
+        void recordActivity({
+          req,
+          user: sessionUser,
+          category: "public",
+          action: "Sent Sunday note broadcast",
+          description: `Subject: "${subject}" — sent to ${result.sent}/${result.total} subscriber(s).`,
+          target: "/admin/subscribers",
+        });
+        return res.json({
+          ok: true,
+          ...result,
+          message:
+            result.total === 0
+              ? "There are no active subscribers to email yet."
+              : `Sunday note sent to ${result.sent} of ${result.total} active subscriber(s)${result.failed ? ` (${result.failed} failed)` : ""}.`,
+        });
+      }
+      return res.status(400).json({ error: "Unknown subscriber action." });
     }
 
     return res.status(404).json({ error: "Unknown resource." });
@@ -3352,6 +3696,31 @@ app.patch("/api/admin/:resource", async (req, res) => {
       return res.json({ message: "Message updated." });
     }
 
+    if (resource === "subscribers") {
+      if (!Number.isFinite(numericId)) return res.status(400).json({ error: "A valid subscriber id is required." });
+      const nextStatus = body.status === "unsubscribed" ? "unsubscribed" : "active";
+      const target = await cols.subscribers.findOne({ id: numericId }, { projection: { email: 1 } });
+      if (!target) return res.status(404).json({ error: "Subscriber not found." });
+      await cols.subscribers.updateOne(
+        { id: numericId },
+        {
+          $set: {
+            status: nextStatus,
+            unsubscribedAt: nextStatus === "unsubscribed" ? new Date() : null,
+          },
+        },
+      );
+      void recordActivity({
+        req,
+        user: sessionUser,
+        category: "public",
+        action: nextStatus === "active" ? "Reactivated subscriber" : "Unsubscribed subscriber",
+        description: `Updated ${target.email} status to ${nextStatus}.`,
+        target: "/admin/subscribers",
+      });
+      return res.json({ message: `Subscriber set to ${nextStatus}.` });
+    }
+
     if (resource === "pages") {
       const updates = { updatedAt: new Date() };
       if (body.title !== undefined) updates.title = String(body.title).trim();
@@ -3511,6 +3880,19 @@ app.delete("/api/admin/:resource", async (req, res) => {
       await cols.messages.deleteOne({ id: numeric });
       return res.json({ message: "Message deleted." });
     }
+    if (resource === "subscribers") {
+      const target = await cols.subscribers.findOne({ id: numeric }, { projection: { email: 1 } });
+      await cols.subscribers.deleteOne({ id: numeric });
+      void recordActivity({
+        req,
+        user: sessionUser,
+        category: "public",
+        action: "Deleted subscriber",
+        description: `Removed subscriber ${target?.email ?? `#${numeric}`}.`,
+        target: "/admin/subscribers",
+      });
+      return res.json({ message: "Subscriber deleted." });
+    }
     return res.status(404).json({ error: "Unknown resource." });
   } catch (error) {
     return res.status(500).json({ error: error.message });
@@ -3573,4 +3955,7 @@ if (existsSync(path.join(distDir, "index.html"))) {
 
 app.listen(PORT, () => {
   console.log(`Meridian Press API server running on http://localhost:${PORT}`);
+  // Check weekly Sunday note scheduler once after startup, then hourly
+  setTimeout(() => void runWeeklySundayNoteCheck(), 60_000).unref?.();
+  setInterval(() => void runWeeklySundayNoteCheck(), 60 * 60 * 1000).unref?.();
 });
